@@ -1,0 +1,281 @@
+/// Turns messages into changes, and keeps the menu, shortcuts and timers in step.
+namespace app
+
+const EXTRA: [core.Action; 5] = [.Paste, .Studio, .Cards, .Icons, .Settings]
+const QUIT: i64 = 90
+const UNPIN: i64 = 91
+const FOLDER: i64 = 92
+const STOP: i64 = 93
+const PAUSE: i64 = 94
+
+/// Loads preferences and history, and makes the folders they live in.
+pub fn start(dir: str) -> App needs { mac.Mac, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    for d in ["Captures", "Drag"] { std.sys.Fs.make_dir_all("$dir/$d") catch { _ => () } }
+    let set = core.Settings {}
+    let saved = std.sys.Fs.read_text("$dir/settings.json") catch { _ => "" }
+    if saved.len() > 0 { set = std.json.decode<core.Settings>(saved) catch { _ => core.Settings {} } }
+    if set.keys.len() != core.BOUND.len() { set.keys = core.default_keys() }
+    if set.folder.len() == 0 { let home = std.sys.home_dir() ?? "/tmp"; set.folder = "$home/Desktop" }
+    let hist = core.History {}
+    let raw = std.sys.Fs.read_text("$dir/history.json") catch { _ => "" }
+    if raw.len() > 0 { hist = std.json.decode<core.History>(raw) catch { _ => core.History {} } }
+    let next: u64 = 1
+    for i in hist.items { next = std.num.max(next, i.id + 1) }
+    let target = mac.target()
+    let menu = mac.Menu.new(target)
+    let all = mac.displays()
+    let a = App { set: move set, hist: move hist, dir: dir.clone(), target, menu, status: mac.status_item(menu), next, card_on: mac.display_at(0.0, 0.0), displays: move all }
+    a.recover()
+    a.sweep()
+    // Nothing else shows on the first run, so the settings do.
+    if saved.len() == 0 { a.open_settings(0) }
+    a
+}
+
+/// Where the settings' shortcut catcher sits.
+priv fn catcher() -> ui.Id { ui.Id.root().child("root").child("catch") }
+priv fn canvas_id() -> ui.Id { ui.Id.root().child("root").child("page").child("mid").child("stage").child("room").child("art").child("input") }
+
+pub fn App.on(mut a: App, move m: Msg, mut cmds: ui.Cmds<Msg>) needs { mac.Mac, objc.BlockRuntime, std.sys.Fs, std.sys.Clock, ui.desktop.Host } {
+    match move m {
+        .Notes => a.read_notes()
+        .Tick => a.tick()
+        .Sweep => a.sweep()
+        .Frame | .Nothing => ()
+        .Quit => a.leave()
+        .Do(k) => a.act(k)
+        .Shade(i, d) => a.shade_do(i, move d)
+        .Card(i, d) => a.card_do(i, move d)
+        .Pin(i, d) => a.pin_do(i, move d)
+        .Ed(i, d) => {
+            // The picture listens for letters as soon as the pointer is over it.
+            let first = match d { .Move(_, _, _) => a.need_focus && a.pop is .None, _ => false }
+            if first { a.need_focus = false; cmds.focus(canvas_id()) }
+            let keep = match d { .Tool(_) => true, .Color(_) => true, .Style(_) => true, .Undo => true, .Redo => true, .Paste => true, .CropDone => true, _ => false }
+            a.ed_do(i, move d)
+            if keep { cmds.focus(canvas_id()) }
+        }
+        .Studio(d) => a.studio_do(move d)
+        .Hist(d) => a.hist_do(move d)
+        .Prefs(s) => a.prefer(move s)
+        .Tab(i) => { a.tab = i; a.stop_catching(); a.check_access() }
+        .OpenSettings(i) => a.open_settings(i)
+        .Allow(i) => {
+            if i == 0 { let _ = mac.Mac.ask_screen_access() } else { mac.ask_control() }
+            mac.open_link("x-apple.systempreferences:com.apple.preference.security?${if i == 0 { "Privacy_ScreenCapture" } else { "Privacy_Accessibility" }}")
+        }
+        .Open(w, s, r) => { a.drop_tip(); a.need_focus = true; a.pop = .Some(Pop { win: w, name: move s, from: r }) }
+        .Shut => {
+            if a.pop is .Some(p) { if p.win is .Editor(_) { cmds.focus(canvas_id()) } }
+            a.pop = .None
+        }
+        .Tip(s) => { if a.tip != s { a.tip = move s; a.tip_at = 0; a.tip_box = .None } }
+        .TipOff(s) => { if a.tip == s { a.drop_tip() } }
+        .Catch(i) => { a.catching = .Some(i); a.rekey = true; cmds.focus(catcher()) }
+        .Caught(key, mods) => {
+            if a.catching is .Some(i) {
+                let code = mac.pressed_key()
+                if key is .Escape { a.set.keys[i] = core.Keys {} } else {
+                    if core.key_name(code).len() == 0 || !(mods.cmd || mods.ctrl || mods.opt) { a.say("Use a key together with ⌘, ⌃ or ⌥"); return }
+                    let k = core.Keys { code, cmd: mods.cmd, shift: mods.shift, opt: mods.opt, ctrl: mods.ctrl }
+                    // One shortcut, one action.
+                    for n in 0..a.set.keys.len() { if a.set.keys[n] == k { a.set.keys[n] = core.Keys {} } }
+                    a.set.keys[i] = k
+                }
+                a.stop_catching()
+                a.save_settings()
+            }
+        }
+        .Folder => {
+            let got = ui.desktop.open_files(ui.desktop.OpenFileOptions { can_choose_files: false, can_choose_directories: true }) catch { _ => .None }
+            if got is .Some(l) { if l.len() > 0 { a.set.folder = l[0].clone(); a.save_settings() } }
+        }
+        .CloseSettings => { a.show_settings = false; a.stop_catching(); a.save_settings() }
+        .RecStop => a.stop_rec(false)
+        .RecPause => a.pause_rec()
+        .RecDiscard => a.stop_rec(true)
+        .RecRestart => {
+            let again: Option<(mac.Display, mac.Box4)> = .None
+            if a.rec is .Some(r) { again = .Some((r.d, r.area)) }
+            a.stop_rec(true)
+            a.again = again
+        }
+        .ScrollAuto => a.scroll_auto()
+        .ScrollAcross => a.scroll_across()
+        .ScrollDone => a.finish_scroll()
+        .ScrollCancel => a.scrolling = .None
+        .CountCancel => a.count = .None
+        .Link(s) => a.follow_link(s)
+    }
+}
+
+/// Shows the settings window on tab `i`.
+pub fn App.open_settings(mut a: App, i: u64) needs { mac.Mac } {
+    a.tab = i
+    a.show_settings = true
+    a.fresh.push(.Settings)
+    a.check_access()
+}
+
+priv fn App.check_access(mut a: App) needs { mac.Mac } {
+    a.can_see = mac.Mac.screen_access()
+    a.can_control = mac.can_control()
+}
+
+priv fn App.drop_tip(mut a: App) { a.tip = ""; a.tip_box = .None }
+
+/// Shows the hint after the pointer has rested on a control, and hides it on a click or a move away.
+priv fn App.tip_tick(mut a: App) needs { mac.Mac } {
+    if a.tip_at == 0 { a.tip_at = a.now }
+    if mac.pressing() { a.drop_tip(); return }
+    let (x, y) = mac.mouse()
+    if a.tip_box is .Some(_) {
+        if core.pt(x, y).dist(a.tip_from) > 70.0 { a.drop_tip() }
+        return
+    }
+    if a.now < a.tip_at + 450_000_000 { return }
+    let v = mac.display_at(x, y).area
+    let w = std.f64.ceil(mac.measure(a.tip, .System, 12.0).w) + 26.0
+    let h: f64 = 28.0
+    let left = std.f64.clamp(x - w / 2.0, v.x + 6.0, std.f64.max(v.x + 6.0, v.x + v.w - w - 6.0))
+    a.tip_box = .Some(mac.Box4 { x: left, y: if y + 24.0 + h > v.y + v.h { y - h - 14.0 } else { y + 24.0 }, w, h })
+    a.tip_from = core.pt(x, y)
+}
+
+priv fn App.stop_catching(mut a: App) { a.catching = .None; a.rekey = true; a.remenu = true }
+
+priv fn App.prefer(mut a: App, move s: core.Settings) needs { mac.Mac, std.sys.Fs } {
+    if s.login != a.set.login { if mac.bundled() { mac.start_at_login(s.login) } else { a.say("Start at login works from Nottam.app") } }
+    if s.camera != a.set.camera { a.cam_off = false }
+    a.set = move s
+    a.save_settings()
+}
+
+pub fn App.follow_link(mut a: App, s: str) needs { mac.Mac, objc.BlockRuntime, std.sys.Fs, std.sys.Clock, ui.desktop.Host } {
+    let l = core.parse_link(s)
+    let .Some(k) = l.action else { a.say("Unknown link"); return }
+    if l.path.len() > 0 { a.open_path(l.path); return }
+    if k == .Record && l.area.w > 0.0 {
+        let d = mac.display_at(l.area.x, l.area.y)
+        a.start_rec(d, mac.Box4 { x: l.area.x - d.area.x, y: l.area.y - d.area.y, ..l.area })
+        return
+    }
+    if k == .Area && l.area.w > 0.0 {
+        let d = mac.display_at(l.area.x, l.area.y)
+        a.shoot_area(d, mac.Box4 { x: l.area.x - d.area.x, y: l.area.y - d.area.y, ..l.area })
+        return
+    }
+    a.act(k)
+}
+
+priv fn App.read_notes(mut a: App) needs { mac.Mac, objc.BlockRuntime, std.sys.Fs, std.sys.Clock, ui.desktop.Host } {
+    while mac.next_note() is .Some(n) {
+        if n.kind == mac.MENU { a.menu_pick(n.a) }
+        if n.kind == mac.URL { let s = mac.take_text(n.a); a.follow_link(s) }
+        if n.kind == mac.REOPEN { a.open_settings(a.tab) }
+        if n.kind == mac.DROP { let s = mac.take_text(n.a); a.dropped(s) }
+        if n.kind == mac.REC_DONE { a.part_done() }
+        if n.kind == mac.REC_FAIL { let s = mac.take_text(n.a); a.say("Recording stopped: $s"); a.stop_rec(false); a.part_done() }
+        if n.kind == mac.COLOR && n.a >= 0 { a.ed_do(a.next_color, .Color(mac.rgb(n.a.to_u32()))) }
+        if n.kind == mac.CLICK { a.saw_click(n.b, n.c, true) }
+        if n.kind == mac.RELEASED { a.saw_click(n.b, n.c, false) }
+        if n.kind == mac.KEY { a.saw_key(n.a.to_u32(), n.b.to_u64()) }
+    }
+}
+
+/// Starts over after "restart" threw the last recording away.
+pub fn App.maybe_again(mut a: App) needs { mac.Mac, objc.BlockRuntime, std.sys.Fs } {
+    if a.rec is .Some(_) { return }
+    if a.again is .Some(p) { a.again = .None; a.start_rec(p.0, p.1) }
+}
+
+/// A dropped file joins the editor under the pointer's window when it is a picture.
+priv fn App.dropped(mut a: App, path: str) needs { mac.Mac, std.sys.Fs } {
+    let key = mac.key_title()
+    for i in 0..a.editors.len() {
+        if title(.Editor(a.editors[i].id)) == key && extension(path) != "nottam" {
+            if mac.read_pic(path) is .Some(p) { a.editors[i].add_pic(p); return }
+        }
+    }
+    a.open_path(path)
+}
+
+priv fn App.menu_pick(mut a: App, id: i64) needs { mac.Mac, objc.BlockRuntime, std.sys.Fs, std.sys.Clock, ui.desktop.Host } {
+    if id >= 1 && id <= core.BOUND.len().to_i64() { a.act(core.BOUND[(id - 1).to_u64()]); return }
+    if id >= 20 && id < 20 + EXTRA.len().to_i64() { a.act(EXTRA[(id - 20).to_u64()]); return }
+    if id == QUIT { a.leave() }
+    if id == UNPIN { a.unlock_pins() }
+    if id == FOLDER { ui.desktop.reveal_file(a.set.folder) catch { _ => a.say("The folder is missing") } }
+    if id == STOP { a.stop_rec(false) }
+    if id == PAUSE { a.pause_rec() }
+}
+
+pub fn App.build_menu(a: App) needs { mac.Mac } {
+    let m = a.menu
+    let icons: [str; 11] = ["square.dashed", "viewfinder", "macwindow", "display", "arrow.clockwise", "arrow.up.and.down.text.horizontal", "text.viewfinder", "timer", "record.circle", "clock", "photo"]
+    m.clear()
+    if a.rec is .Some(r) {
+        m.item(STOP, "Stop Recording", "stop.circle", a.set.keys[8].show(), false)
+        m.item(PAUSE, if r.paused { "Resume Recording" } else { "Pause Recording" }, "pause.circle", "", false)
+        m.line()
+    }
+    for i in 0..9u64 {
+        m.item(i.to_i64() + 1, core.BOUND_NAMES[i], icons[i], a.set.keys[i].show(), false)
+        if i == 0 || i == 5 || i == 7 { m.line() }
+    }
+    m.line()
+    m.item(11, "Annotate a File…", "photo", a.set.keys[10].show(), false)
+    m.item(20, "Annotate Clipboard", "doc.on.clipboard", "", false)
+    m.item(21, "Video Studio…", "wand.and.stars", "", false)
+    m.line()
+    m.item(10, "Capture History", "clock", a.set.keys[9].show(), false)
+    m.item(22, "Reopen Last Card", "arrow.uturn.backward", "", false)
+    m.item(FOLDER, "Show Save Folder", "folder", "", false)
+    m.item(23, "Hide Desktop Icons in Captures", "menubar.dock.rectangle", "", a.set.hide_icons)
+    let locked = false
+    for p in a.pins { if p.locked { locked = true } }
+    if locked { m.item(UNPIN, "Unlock Pins", "lock.open", "", false) }
+    m.line()
+    m.item(24, "Settings…", "gearshape", "", false)
+    m.item(QUIT, "Quit Nottam", "power", "", false)
+}
+
+pub fn App.show_status(a: App) needs { mac.Mac } {
+    if a.rec is .Some(_) { a.status.show("record.circle.fill", if a.set.show_time { " ${clock(a.rec_seconds())}" } else { "" }) } else { a.status.show("viewfinder", "") }
+}
+
+/// Runs while something is moving or due.
+priv fn App.tick(mut a: App) needs { mac.Mac, objc.BlockRuntime, std.sys.Fs, std.sys.Clock } {
+    if a.toast.len() > 0 && a.now > a.toast_until { a.toast = "" }
+    if a.count is .Some(c) { if a.now >= c.until && !a.hold_for_camera(c) { a.finish_count(c) } }
+    if a.tip.len() > 0 { a.tip_tick() }
+    if a.show_settings && !(a.can_see && a.can_control) { a.check_access() }
+    if a.rec is .Some(_) {
+        if a.set.studio { a.track() }
+        a.show_status()
+        a.part_done()
+    }
+    if a.scrolling is .Some(_) { a.scroll_tick() }
+    if a.set.card_close > 0 {
+        let old: Vec<u64> = []
+        for c in a.cards { if !c.hover && a.now > c.born + a.set.card_close * 1_000_000_000 { old.push(c.item.id) } }
+        for id in old { a.drop_card(id) }
+    }
+    if a.studio is .Some(s) { if s.playing { a.draw_studio() } }
+}
+
+/// How often `tick` should run, in milliseconds; 0 when nothing is going on.
+pub fn App.beat(a: App) -> i64 {
+    if a.job is .Some(_) { return 5 }
+    if a.rec is .Some(_) || a.studio_playing() { return 33 }
+    if a.tip.len() > 0 { return 90 }
+    if a.scrolling is .Some(_) { return 180 }
+    if a.count is .Some(_) { return 100 }
+    // Watching for the camera's first picture.
+    if a.cam_spot() is .Some(_) && !a.cam_live { return 100 }
+    if a.toast.len() > 0 || (a.set.card_close > 0 && a.cards.len() > 0) { return 400 }
+    if a.show_settings && !(a.can_see && a.can_control) { return 1500 }
+    0
+}
+
+priv fn App.studio_playing(a: App) -> bool { match a.studio { .Some(s) => s.playing, .None => false } }

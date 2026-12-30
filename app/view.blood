@@ -1,0 +1,521 @@
+/// Shared look of Nottam's windows, and the small floating ones.
+namespace app
+
+pub fn theme(a: App) -> ui.tokens.Theme { if a.set.light { .Light } else { .Dark } }
+
+@derive(Copy) pub struct Skin { pub bg: ui.Color, pub panel: ui.Color, pub raised: ui.Color, pub line: ui.Color, pub ink: ui.Color, pub dim: ui.Color, pub accent: ui.Color }
+
+pub const RED: u32 = 0xFF453A
+pub const BLUE: u32 = 0x3B82F6
+
+pub fn hex(c: u32, a: f32) -> ui.Color { ui.Color.from_rgb(c, a) }
+
+pub fn skin(light: bool) -> Skin {
+    if light {
+        Skin { bg: hex(0xF4F4F6, 1.0), panel: hex(0xFFFFFF, 1.0), raised: hex(0x000000, 0.06), line: hex(0x000000, 0.1), ink: hex(0x1B1B1F, 1.0), dim: hex(0x6B6B76, 1.0), accent: hex(BLUE, 1.0) }
+    } else {
+        Skin { bg: hex(0x17171A, 1.0), panel: hex(0x1F1F23, 1.0), raised: hex(0xFFFFFF, 0.08), line: hex(0xFFFFFF, 0.1), ink: hex(0xF2F2F5, 1.0), dim: hex(0x9A9AA5, 1.0), accent: hex(BLUE, 1.0) }
+    }
+}
+
+pub fn font(pt: f32, bold: bool) -> ui.Font { ui.Font { size_pt: pt, face: if bold { 1 } else { 0 }, explicit_face: bold } }
+
+pub fn label(mut v: ui.View<Msg>, key: str, s: str, pt: f32, bold: bool, c: ui.Color) {
+    let st = v.style(ui.Style { color: .Some(c), font: font(pt, bold) })
+    v.text(key, s, st)
+}
+
+/// Places `body` at `x`, `y` inside a stack.
+pub fn at(mut v: ui.View<Msg>, key: str, x: f64, y: f64, body: (mut ui.View<Msg>) -> ()) {
+    v.col(key, ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: x.to_f32(), top: y.to_f32() } }) { mut v => body(mut v) }
+}
+
+/// A filled rectangle at a position inside a stack.
+pub fn block(mut v: ui.View<Msg>, key: str, r: mac.Box4, s: ui.Style) {
+    if r.w <= 0.0 || r.h <= 0.0 { return }
+    let st = v.style(s)
+    at(mut v, key, r.x, r.y) { mut v => v.rect("r", ui.Box { w: .Fixed { pt: r.w.to_f32() }, h: .Fixed { pt: r.h.to_f32() }, style: st }) }
+}
+
+/// A round or pill button with a symbol and an optional label.
+pub fn chip(mut v: ui.View<Msg>, key: str, symbol: str, text: str, on: bool, ink: ui.Color, tint: ui.Color, move msg: Msg) {
+    face(mut v, key, symbol, text, on, false, ink, tint)
+    v.on_click(move msg)
+}
+
+/// What a button looks like. `menu` adds the small arrow of one that opens a menu.
+pub fn face(mut v: ui.View<Msg>, key: str, symbol: str, text: str, on: bool, menu: bool, ink: ui.Color, tint: ui.Color) {
+    let bare = text.len() == 0
+    let w: ui.Sizing = if bare && !menu { .Fixed { pt: 30.0 } } else if bare && symbol.len() == 0 { .Fixed { pt: 17.0 } } else { .Hug }
+    let base = ui.Style { radius: 8.0, bg: if on { .Some(tint) } else { .Some(ui.Color.clear()) }, hover_bg: .Some(if on { tint } else { ink.with_alpha(0.12) }), pressed_bg: .Some(ink.with_alpha(0.2)) }
+    let st = v.style(base)
+    // White on a solid colour; the given ink on the see-through tints.
+    let c = if on && tint.a > 0.99 { hex(WHITE, 1.0) } else { ink }
+    v.row(key, ui.Box { w, h: .Fixed { pt: 30.0 }, gap: if bare { 4.0 } else { 6.0 }, align: .Center, justify: .Center, style: st, pad: ui.Insets.xy(if !bare { 9.0 } else if menu && symbol.len() > 0 { 7.0 } else { 0.0 }, 0.0) }) { mut v =>
+        if symbol.len() > 0 { v.icon("i", symbol, ui.Size { w: 17.0, h: 17.0 }, ui.IconSpec { pt_size: 14.0, tint: .Color { color: c } }) }
+        if !bare { label(mut v, "t", text, 12.0, true, c) }
+        if menu { v.icon("m", "chevron.down", ui.Size { w: 9.0, h: 9.0 }, ui.IconSpec { pt_size: 8.0, tint: .Color { color: c.scale_alpha(0.65) } }) }
+    }
+}
+
+/// A button with only a symbol, so it always comes with a hint saying what it does.
+pub fn icon(mut v: ui.View<Msg>, key: str, symbol: str, hint: str, on: bool, ink: ui.Color, tint: ui.Color, move msg: Msg) {
+    chip(mut v, key, symbol, "", on, ink, tint, move msg)
+    tip(mut v, hint)
+}
+
+/// Shows `hint` when the pointer rests on the control declared just before this.
+pub fn tip(mut v: ui.View<Msg>, hint: str) {
+    v.on_input_masked(ui.InputMask.of(.Move).with(.Leave)) { move e =>
+        match e.kind {
+            .Move => ui.Reply<Msg>.Send(Msg.Tip(hint.clone()))
+            .Leave => ui.Reply<Msg>.Send(Msg.TipOff(hint.clone()))
+            _ => ui.Reply<Msg>.Pass
+        }
+    }
+}
+
+pub fn draw_tip(a: App, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(hex(0x2C2C31, 1.0)), radius: 7.0, border_w: 1.0, border: .Some(hex(WHITE, 0.18)) })
+    v.col("t", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: st }) { mut v => label(mut v, "s", a.tip, 12.0, false, hex(WHITE, 0.95)) }
+}
+
+/// A named on/off switch filling the row.
+pub fn toggle(mut v: ui.View<Msg>, key: str, name: str, on: bool, move msg: Msg, k: Skin) {
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, align: .Center, justify: .SpaceBetween }) { mut v =>
+        label(mut v, "n", name, 13.0, false, k.ink)
+        let track = v.style(ui.Style { bg: .Some(if on { k.accent } else { k.ink.with_alpha(0.22) }), radius: 10.0 })
+        v.row("t", ui.Box { w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 20.0 }, style: track, pad: ui.Insets.all(2.0), justify: if on { .End } else { .Start } }) { mut v =>
+            v.rect("k", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, style: v.style(ui.Style { bg: .Some(hex(0xFFFFFF, 1.0)), radius: 8.0 }) })
+        }
+    }
+    v.on_click(move msg)
+}
+
+/// A filled or plain push button.
+pub fn push(mut v: ui.View<Msg>, key: str, text: str, main: bool, wide: bool, k: Skin, move msg: Msg) {
+    let bg = if main { k.accent } else { k.raised }
+    let st = v.style(ui.Style { bg: .Some(bg), hover_bg: .Some(bg.with_alpha(if main { 0.85 } else { 0.18 })), radius: 8.0, pad: ui.Insets.xy(14.0, 0.0) })
+    v.row(key, ui.Box { w: if wide { .Fill } else { .Hug }, h: .Fixed { pt: if wide { 34.0 } else { 28.0 } }, align: .Center, justify: .Center, style: st }) { mut v => label(mut v, "t", text, 12.5, true, if main { hex(0xFFFFFF, 1.0) } else { k.ink }) }
+    v.on_click(move msg)
+}
+
+/// The dark rounded bar behind floating controls.
+pub fn bar(mut v: ui.View<Msg>, key: str, body: (mut ui.View<Msg>) -> ()) {
+    let st = v.style(ui.Style { bg: .Some(hex(0x1C1C20, 1.0)), radius: 12.0, border_w: 1.0, border: .Some(hex(0xFFFFFF, 0.12)), pad: ui.Insets.xy(8.0, 6.0) })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center, style: st }) { mut v => body(mut v) }
+}
+
+pub const WHITE: u32 = 0xFFFFFF
+
+pub fn sep(mut v: ui.View<Msg>, key: str) {
+    let st = v.style(ui.Style { bg: .Some(hex(WHITE, 0.14)) })
+    v.rect(key, ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 18.0 }, style: st })
+}
+
+pub fn clock(s: u64) -> str {
+    let r = s % 60
+    "${s / 60}:${if r < 10 { "0" } else { "" }}$r"
+}
+
+/// Whole points as text.
+pub fn whole(v: f64) -> str { "${std.f64.round(v).to_i64()}" }
+
+// ---- The capture overlay
+
+pub fn draw_shade(a: App, ix: u64, mut v: ui.View<Msg>) {
+    let .Some(s) = a.shade else { return }
+    if ix >= s.shots.len() { return }
+    let w = s.shots[ix].d.area.w
+    let h = s.shots[ix].d.area.h
+    v.stack("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        let back = a.tex(.Shade(ix), 0)
+        if a.set.freeze && !back.is_none() { v.image("frozen", ui.Size { w: w.to_f32(), h: h.to_f32() }, back) }
+        let here = ix == s.on
+        let hole = mac.Box4 {}
+        if here {
+            if s.by_window {
+                if s.hover is .Some(i) {
+                    let r = s.wins[i].area
+                    hole = core.within(mac.Box4 { x: r.x - s.shots[ix].d.area.x, y: r.y - s.shots[ix].d.area.y, ..r }, mac.Box4 { x: 0.0, y: 0.0, w, h })
+                }
+            } else { hole = s.sel }
+        }
+        let dim = ui.Style { bg: .Some(hex(0x000000, if s.by_window { 0.28 } else { 0.4 })) }
+        if hole.w < 1.0 {
+            // An almost clear sheet still catches the pointer before anything is selected.
+            block(mut v, "all", mac.Box4 { x: 0.0, y: 0.0, w, h }, ui.Style { bg: .Some(hex(0x000000, if s.mode == .All || s.by_window { 0.28 } else { 0.08 })) })
+        } else {
+            block(mut v, "d0", mac.Box4 { x: 0.0, y: 0.0, w, h: hole.y }, dim)
+            block(mut v, "d1", mac.Box4 { x: 0.0, y: hole.y + hole.h, w, h: h - hole.y - hole.h }, dim)
+            block(mut v, "d2", mac.Box4 { x: 0.0, y: hole.y, w: hole.x, h: hole.h }, dim)
+            block(mut v, "d3", mac.Box4 { x: hole.x + hole.w, y: hole.y, w: w - hole.x - hole.w, h: hole.h }, dim)
+            let edge = if s.by_window { ui.Style { bg: .Some(hex(BLUE, 0.22)), border_w: 2.0, border: .Some(hex(BLUE, 1.0)), radius: 10.0 } } else { ui.Style { bg: .Some(hex(WHITE, 0.004)), border_w: 1.0, border: .Some(hex(WHITE, 0.95)) } }
+            block(mut v, "edge", hole, edge)
+        }
+        if here && !s.by_window && s.sel.w > 0.0 {
+            let ty = if s.sel.y > 30.0 { s.sel.y - 28.0 } else { s.sel.y + 8.0 }
+            at(mut v, "size", s.sel.x, ty) { mut v => tag(mut v, "t", "${whole(s.sel.w)} × ${whole(s.sel.h)}") }
+        }
+        if here && s.set {
+            for i in 0..8u64 {
+                let p = core.handle(s.sel, i)
+                at(mut v, "h$i", p.x - 5.0, p.y - 5.0) { mut v =>
+                    let st = v.style(ui.Style { bg: .Some(hex(WHITE, 1.0)), border_w: 1.5, border: .Some(hex(BLUE, 1.0)), radius: 5.0 })
+                    v.rect("k", ui.Box { w: .Fixed { pt: 10.0 }, h: .Fixed { pt: 10.0 }, style: st })
+                }
+            }
+        }
+        if here && !s.set && !s.by_window {
+            if a.set.crosshair {
+                let line = ui.Style { bg: .Some(hex(WHITE, 0.55)) }
+                block(mut v, "cx", mac.Box4 { x: s.at.x, y: 0.0, w: 1.0, h }, line)
+                block(mut v, "cy", mac.Box4 { x: 0.0, y: s.at.y, w, h: 1.0 }, line)
+            }
+            if a.set.magnifier { lens(a, s, ix, w, h, mut v) }
+        }
+        if here && s.typed.len() > 0 { at(mut v, "typed", s.at.x + 14.0, s.at.y - 34.0) { mut v => tag(mut v, "t", "${s.typed}  ↩") } }
+        // Pointer input sits above the drawing and under the toolbar.
+        v.rect("input", ui.Box { w: .Fill, h: .Fill })
+        v.on_input_masked(ui.InputMask.pointer()) { move e =>
+            match e.kind {
+                .Down { button, .. } => if button == .Right { ui.Reply<Msg>.Send(Msg.Shade(ix, .Cancel)) } else { ui.Reply<Msg>.Send(Msg.Shade(ix, .Down(e.x.to_f64(), e.y.to_f64()))) }
+                .Move => ui.Reply<Msg>.Send(Msg.Shade(ix, .Move(e.x.to_f64(), e.y.to_f64(), e.mods.shift)))
+                .Up { .. } => ui.Reply<Msg>.Send(Msg.Shade(ix, .Up))
+                _ => ui.Reply<Msg>.Pass
+            }
+        }
+        if here && (s.set || s.mode == .All || s.mode == .Record) && s.from is .None { tools(a, s, ix, w, h, mut v) }
+    }
+}
+
+priv fn tag(mut v: ui.View<Msg>, key: str, s: str) {
+    let st = v.style(ui.Style { bg: .Some(hex(0x000000, 0.75)), radius: 6.0, pad: ui.Insets.xy(8.0, 3.0) })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, style: st }) { mut v => label(mut v, "t", s, 12.0, true, hex(WHITE, 1.0)) }
+}
+
+priv fn lens(a: App, s: Shade, ix: u64, w: f64, h: f64, mut v: ui.View<Msg>) {
+    let id = a.tex(.Shade(ix), 1)
+    if id.is_none() { return }
+    let x = if s.at.x + 170.0 > w { s.at.x - 156.0 } else { s.at.x + 20.0 }
+    let y = if s.at.y + 200.0 > h { s.at.y - 176.0 } else { s.at.y + 20.0 }
+    at(mut v, "lens", x, y) { mut v =>
+        let st = v.style(ui.Style { radius: 12.0, border_w: 2.0, border: .Some(hex(WHITE, 0.9)), clip_children: true, bg: .Some(hex(0x000000, 1.0)) })
+        v.stack("f", ui.Box { w: .Fixed { pt: 136.0 }, h: .Fixed { pt: 136.0 }, style: st }) { mut v =>
+            v.image("z", ui.Size { w: 136.0, h: 136.0 }, id)
+            block(mut v, "m", mac.Box4 { x: 63.0, y: 63.0, w: 10.0, h: 10.0 }, ui.Style { border_w: 1.5, border: .Some(hex(RED, 1.0)) })
+        }
+    }
+    at(mut v, "at", x, y + 142.0) { mut v => tag(mut v, "t", "${whole(s.at.x)}, ${whole(s.at.y)}  ${s.hex}") }
+}
+
+const DELAYS: [u64; 4] = [0, 3, 5, 10]
+
+/// The capture toolbar. Pictures and recordings share it: what to make, what to cover, how, and go.
+priv fn tools(a: App, s: Shade, ix: u64, w: f64, h: f64, mut v: ui.View<Msg>) {
+    let wide: f64 = 760.0
+    let tall: f64 = 44.0
+    let x = std.f64.clamp(if s.set { s.sel.x + s.sel.w / 2.0 - wide / 2.0 } else { (w - wide) / 2.0 }, 12.0, std.f64.max(12.0, w - wide - 12.0))
+    let y = if !s.set { h - tall - 54.0 } else if s.sel.y + s.sel.h + tall + 26.0 < h { s.sel.y + s.sel.h + 14.0 } else if s.sel.y > tall + 44.0 { s.sel.y - tall - 38.0 } else { h - tall - 54.0 }
+    let ink = hex(WHITE, 0.95)
+    let off = hex(WHITE, 0.5)
+    let lit = hex(WHITE, 0.18)
+    let film = s.mode == .Record
+    let p = a.set
+    let win: Win = .Shade(ix)
+    at(mut v, "tools", x, y) { mut v =>
+        v.col("c", ui.Box { w: .Fixed { pt: wide.to_f32() }, h: .Hug, align: .Center }) { mut v =>
+            bar(mut v, "bar") { mut v =>
+                icon(mut v, "x", "xmark", "Cancel (Esc)", false, ink, lit, Msg.Shade(ix, .Cancel))
+                sep(mut v, "s0")
+                icon(mut v, "photo", "camera", "Take a picture", !film, if film { off } else { ink }, lit, Msg.Shade(ix, .Photo))
+                icon(mut v, "film", "video", "Record a video", film, if film { ink } else { off }, lit, Msg.Shade(ix, .Record))
+                sep(mut v, "s1")
+                icon(mut v, "area", "viewfinder", "Area: drag to choose it", s.pick == 0, ink, lit, Msg.Shade(ix, .Region))
+                icon(mut v, "win", "macwindow", "Window: click the one you want", s.pick == 1, ink, lit, Msg.Shade(ix, .Window))
+                icon(mut v, "full", "display", "Screen: the whole display", s.pick == 2, ink, lit, Msg.Shade(ix, .Full))
+                sep(mut v, "s2")
+                if film {
+                    if !p.gif {
+                        icon(mut v, "mic", if p.mic { "mic.fill" } else { "mic.slash" }, if p.mic { "Microphone is on" } else { "Microphone is off" }, p.mic, if p.mic { ink } else { off }, lit, prefs(p) { mut n => n.mic = !n.mic })
+                        icon(mut v, "audio", if p.audio { "speaker.wave.2.fill" } else { "speaker.slash" }, if p.audio { "Mac audio is on" } else { "Mac audio is off" }, p.audio, if p.audio { ink } else { off }, lit, prefs(p) { mut n => n.audio = !n.audio })
+                    }
+                    icon(mut v, "cam", "web.camera", if p.camera { "Camera is on" } else { "Camera is off" }, p.camera, if p.camera { ink } else { off }, lit, prefs(p) { mut n => n.camera = !n.camera })
+                } else {
+                    icon(mut v, "scr", "arrow.up.and.down.text.horizontal", "Capture while scrolling", false, ink, lit, Msg.Shade(ix, .Scroll))
+                    icon(mut v, "ocr", "text.viewfinder", "Copy the text in the area", false, ink, lit, Msg.Shade(ix, .Text))
+                }
+                opener(mut v, "opt", "slider.horizontal.3", "", "Shape, timer and more", false, ink, lit, win, "options")
+                sep(mut v, "s3")
+                if s.set {
+                    let hint = if film { if p.gif { "Start recording a GIF (Return)" } else { "Start recording (Return)" } } else if s.timed { "Take the picture in ${p.timer} seconds (Return)" } else { "Take the picture (Return)" }
+                    icon(mut v, "go", if film { "record.circle" } else if s.timed { "timer" } else { "camera.shutter.button" }, hint, true, ink, hex(if film { RED } else { BLUE }, 1.0), Msg.Shade(ix, .Shoot))
+                } else {
+                    v.row("hint", ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => label(mut v, "t", if s.by_window { "Click a window" } else { "Drag over an area" }, 12.0, false, hex(WHITE, 0.6)) }
+                }
+            }
+        }
+    }
+    let k = skin(false)
+    let inner: f64 = 324.0
+    popover(a, win, "options", inner + 32.0, (w, h), k, mut v) { mut v =>
+        v.col("in", ui.Box { w: .Fill, h: .Hug, gap: 4.0, pad: ui.Insets.xy(8.0, 2.0) }) { mut v =>
+            if film {
+                label(mut v, "h0", "Record as", 11.0, true, k.dim)
+                segments(mut v, "kind", ["Video", "GIF"], if p.gif { 1 } else { 0 }, inner, k) { i => prefs(p) { mut n => n.gif = i == 1 } }
+            } else {
+                label(mut v, "h0", "Self-timer", 11.0, true, k.dim)
+                let now: u64 = 0
+                if s.timed { for i in 1..DELAYS.len() { if DELAYS[i] == p.timer { now = i } } }
+                segments(mut v, "wait", ["Off", "3s", "5s", "10s"], now, inner, k) { i => Msg.Shade(ix, .Delay(DELAYS[i])) }
+            }
+            v.spacer("g1", .Fixed { pt: 1.0 }, .Fixed { pt: 4.0 })
+            label(mut v, "h1", "Shape", 11.0, true, k.dim)
+            segments(mut v, "shape", core.ASPECT_NAMES, s.aspect, inner, k) { i => Msg.Shade(ix, .Aspect(i)) }
+        }
+        rule(mut v, "r1", k)
+        if film {
+            flick(mut v, "cur", "Show the pointer", p.rec_cursor, k, prefs(p) { mut n => n.rec_cursor = !n.rec_cursor })
+            flick(mut v, "clk", "Highlight clicks", p.clicks, k, prefs(p) { mut n => n.clicks = !n.clicks })
+            flick(mut v, "key", "Show keystrokes", p.show_keys, k, prefs(p) { mut n => n.show_keys = !n.show_keys })
+            if !p.gif { flick(mut v, "stu", "Edit in the video studio afterwards", p.studio, k, prefs(p) { mut n => n.studio = !n.studio }) }
+            rule(mut v, "r2", k)
+        }
+        item(mut v, "set", "gearshape", if film { "Recording settings…" } else { "Capture settings…" }, "", false, k, Msg.Shade(ix, .Options))
+    }
+}
+
+/// A message carrying the settings with one change made.
+pub fn prefs(s: core.Settings, change: (mut core.Settings) -> ()) -> Msg {
+    let n = s.clone()
+    change(mut n)
+    Msg.Prefs(move n)
+}
+
+// ---- Corner cards
+
+pub fn card_height(c: Card, w: f64) -> f64 { std.f64.clamp(w / c.ratio, w * 0.42, w * 0.8) }
+
+pub fn cards_size(a: App) -> (f64, f64) {
+    let w = a.set.card_size
+    let h: f64 = 8.0
+    for c in a.cards { h += card_height(c, w) + 12.0 }
+    (w + 32.0, h + 8.0)
+}
+
+pub fn draw_cards(a: App, mut v: ui.View<Msg>) {
+    let w = a.set.card_size
+    v.col("cards", ui.Box { w: .Fill, h: .Fill, gap: 12.0, pad: ui.Insets.xy(16.0, 8.0) }) { mut v =>
+        for i in 0..a.cards.len() {
+            let c = a.cards[i]
+            let id = c.item.id
+            let h = card_height(c, w)
+            let st = v.style(ui.Style { bg: .Some(hex(0x2A2A2F, 1.0)), radius: 12.0, clip_children: true, border_w: 1.0, border: .Some(hex(WHITE, 0.22)), shadow_blur: 14.0, shadow_dy: 4.0, shadow_alpha: 0.4, opacity: (1.0 - std.f64.min(0.7, std.f64.abs(c.slide) / 130.0)).to_f32() })
+            v.stack_ix(id, ui.Box { w: .Fixed { pt: w.to_f32() }, h: .Fixed { pt: h.to_f32() }, style: st }) { mut v =>
+                let t = a.tex(.Cards, id)
+                if !t.is_none() {
+                    // Fill the card, cropping the longer side.
+                    let iw = std.f64.max(w, h * c.ratio)
+                    let ih = iw / c.ratio
+                    v.image("p", ui.Size { w: iw.to_f32(), h: ih.to_f32() }, t)
+                }
+                if c.item.kind != .Image && !c.hover { at(mut v, "badge", 8.0, h - 28.0) { mut v => tag(mut v, "t", if c.item.kind == .Gif { "GIF" } else { "Video" }) } }
+                v.rect("input", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(hex(0x000000, if c.hover { 0.62 } else { 0.001 })) }) })
+                if c.hover {
+                    let ink = hex(WHITE, 1.0)
+                    let shade = hex(0x000000, 0.45)
+                    at(mut v, "tl", 6.0, 6.0) { mut v => icon(mut v, "x", "xmark", "Close", true, ink, shade, Msg.Card(id, .Close)) }
+                    at(mut v, "tr", w - 36.0, 6.0) { mut v => icon(mut v, "p", "pin", "Pin to the screen", true, ink, shade, Msg.Card(id, .Pin)) }
+                    at(mut v, "bl", 6.0, h - 36.0) { mut v => icon(mut v, "e", if c.item.kind == .Image { "pencil" } else { "wand.and.stars" }, if c.item.kind == .Image { "Annotate" } else { "Open in the video studio" }, true, ink, shade, Msg.Card(id, .Edit)) }
+                    at(mut v, "br", w - 36.0, h - 36.0) { mut v => icon(mut v, "d", "trash", "Delete", true, ink, shade, Msg.Card(id, .Trash)) }
+                    if c.item.kind == .Image { at(mut v, "bm", w / 2.0 - 15.0, h - 36.0) { mut v => icon(mut v, "o", "text.viewfinder", "Copy the text in it", true, ink, shade, Msg.Card(id, .Text)) } }
+                    at(mut v, "mid", w / 2.0 - 41.0, h / 2.0 - 34.0) { mut v =>
+                        v.col("c", ui.Box { w: .Fixed { pt: 82.0 }, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                            pill(mut v, "copy", "Copy", Msg.Card(id, .Copy))
+                            pill(mut v, "save", "Save", Msg.Card(id, .Save))
+                        }
+                    }
+                    at(mut v, "info", w / 2.0 - 45.0, 10.0) { mut v => v.row("r", ui.Box { w: .Fixed { pt: 90.0 }, h: .Hug, justify: .Center }) { mut v => label(mut v, "t", "${whole(c.item.w)} × ${whole(c.item.h)}", 10.5, true, hex(WHITE, 0.85)) } }
+                }
+            }
+            // On the card, not its background, so pointing at a button still counts as pointing at the card.
+            v.on_input_masked(ui.InputMask.pointer().with(.Leave).with(.Wheel)) { move e =>
+                let x = e.x.to_f64()
+                let y = e.y.to_f64()
+                match e.kind {
+                    .Down { clicks, .. } => ui.Reply<Msg>.Send(Msg.Card(id, if clicks > 1 { .Edit } else { .Press(x, y) }))
+                    .Move => ui.Reply<Msg>.Send(Msg.Card(id, .Move(x, y)))
+                    .Up { .. } => ui.Reply<Msg>.Send(Msg.Card(id, .Up))
+                    .Leave => ui.Reply<Msg>.Send(Msg.Card(id, .Hover(false)))
+                    .Wheel { dx, .. } => ui.Reply<Msg>.Send(Msg.Card(id, .Swipe(dx.to_f64())))
+                    _ => ui.Reply<Msg>.Pass
+                }
+            }
+        }
+    }
+}
+
+priv fn pill(mut v: ui.View<Msg>, key: str, s: str, move msg: Msg) {
+    let st = v.style(ui.Style { bg: .Some(hex(WHITE, 0.95)), hover_bg: .Some(hex(WHITE, 1.0)), radius: 14.0 })
+    v.row(key, ui.Box { w: .Fixed { pt: 74.0 }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center, style: st }) { mut v => label(mut v, "t", s, 12.5, true, hex(0x111111, 1.0)) }
+    v.on_click(move msg)
+}
+
+// ---- Pins
+
+pub fn draw_pin(a: App, id: u64, mut v: ui.View<Msg>) {
+    let .Some(i) = a.pin(id) else { return }
+    let p = a.pins[i]
+    let w = p.at.w
+    v.stack("pin", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        let t = a.tex(.Pin(id), 0)
+        if !t.is_none() { v.image("p", ui.Size { w: w.to_f32(), h: p.at.h.to_f32() }, t) }
+        v.rect("input", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(hex(0x000000, 0.001)), border_w: if p.hover { 1.0 } else { 0.0 }, border: .Some(hex(WHITE, 0.5)) }) })
+        if p.hover && p.grab is .None && w > 150.0 {
+            let ink = hex(WHITE, 1.0)
+            let shade = hex(0x000000, 0.6)
+            at(mut v, "tl", 6.0, 6.0) { mut v => icon(mut v, "x", "xmark", "Close", true, ink, shade, Msg.Pin(id, .Close)) }
+            at(mut v, "tr", w - 108.0, 6.0) { mut v =>
+                v.row("r", ui.Box { w: .Hug, h: .Hug, gap: 4.0 }) { mut v =>
+                    icon(mut v, "e", "pencil", "Annotate", true, ink, shade, Msg.Pin(id, .Edit))
+                    icon(mut v, "c", "doc.on.doc", "Copy", true, ink, shade, Msg.Pin(id, .Copy))
+                    icon(mut v, "l", "lock", "Lock in place (unlock from the menu bar)", true, ink, shade, Msg.Pin(id, .Lock))
+                }
+            }
+        }
+        let none = ui.Mods {}
+        let fast = ui.Mods { shift: true }
+        v.key(.Left, none, Msg.Pin(id, .Nudge(-1.0, 0.0)))
+        v.key(.Right, none, Msg.Pin(id, .Nudge(1.0, 0.0)))
+        v.key(.Up, none, Msg.Pin(id, .Nudge(0.0, -1.0)))
+        v.key(.Down, none, Msg.Pin(id, .Nudge(0.0, 1.0)))
+        v.key(.Left, fast, Msg.Pin(id, .Nudge(-10.0, 0.0)))
+        v.key(.Right, fast, Msg.Pin(id, .Nudge(10.0, 0.0)))
+        v.key(.Up, fast, Msg.Pin(id, .Nudge(0.0, -10.0)))
+        v.key(.Down, fast, Msg.Pin(id, .Nudge(0.0, 10.0)))
+        v.key(.Escape, none, Msg.Pin(id, .Close))
+    }
+    // On the whole pin, so pointing at one of its buttons doesn't count as leaving it.
+    v.on_input_masked(ui.InputMask.pointer().with(.Leave).with(.Wheel)) { move e =>
+        match e.kind {
+            .Down { button, clicks } => ui.Reply<Msg>.Send(Msg.Pin(id, if button == .Right { .Lock } else if clicks > 1 { .Close } else { .Grab(e.x.to_f64(), e.y.to_f64()) }))
+            .Move => ui.Reply<Msg>.Send(Msg.Pin(id, .Move))
+            .Up { .. } => ui.Reply<Msg>.Send(Msg.Pin(id, .Drop))
+            .Leave => ui.Reply<Msg>.Send(Msg.Pin(id, .Hover(false)))
+            .Wheel { dy, .. } => ui.Reply<Msg>.Send(Msg.Pin(id, if e.mods.opt { .Alpha(dy.to_f64() * 0.01) } else { .Zoom(1.0 + dy.to_f64() * 0.006) }))
+            _ => ui.Reply<Msg>.Pass
+        }
+    }
+}
+
+// ---- Toast, countdown, recording and scrolling controls
+
+pub fn draw_toast(a: App, mut v: ui.View<Msg>) {
+    v.col("t", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        bar(mut v, "b") { mut v => v.row("p", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets.xy(8.0, 5.0) }) { mut v => label(mut v, "s", a.toast, 13.0, true, hex(WHITE, 0.95)) } }
+    }
+}
+
+/// What shows until the camera's own picture covers it.
+pub fn draw_camera(a: App, mut v: ui.View<Msg>) {
+    if a.cam_live { v.rect("c", ui.Box { w: .Fill, h: .Fill }); return }
+    let .Some(b) = a.cam_spot() else { return }
+    let st = v.style(ui.Style { bg: .Some(hex(0x1C1C20, 1.0)), radius: a.cam_round(b.w).to_f32(), border_w: 1.0, border: .Some(hex(WHITE, 0.2)) })
+    v.col("c", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.icon("i", "web.camera", ui.Size { w: 28.0, h: 28.0 }, ui.IconSpec { pt_size: 22.0, tint: .Color { color: hex(WHITE, 0.8) } })
+        if b.w > 110.0 { label(mut v, "t", "Starting camera…", 11.0, false, hex(WHITE, 0.6)) }
+    }
+}
+
+pub fn draw_count(a: App, mut v: ui.View<Msg>) {
+    let .Some(c) = a.count else { return }
+    let left = if c.until > a.now { (c.until - a.now + 999_999_999) / 1_000_000_000 } else { 0 }
+    let st = v.style(ui.Style { bg: .Some(hex(0x1C1C20, 0.92)), radius: 60.0, border_w: 1.0, border: .Some(hex(WHITE, 0.15)) })
+    v.col("c", ui.Box { w: .Fixed { pt: 120.0 }, h: .Fixed { pt: 120.0 }, align: .Center, justify: .Center, style: st }) { mut v => if left > 0 { label(mut v, "n", "$left", 54.0, true, hex(WHITE, 1.0)) } else { v.icon("i", "web.camera", ui.Size { w: 40.0, h: 40.0 }, ui.IconSpec { pt_size: 32.0, tint: .Color { color: hex(WHITE, 1.0) } }) } }
+    v.on_click(Msg.CountCancel)
+}
+
+pub fn draw_bar(a: App, mut v: ui.View<Msg>) {
+    let ink = hex(WHITE, 0.95)
+    let blue = hex(BLUE, 1.0)
+    v.col("o", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        bar(mut v, "b") { mut v =>
+            if a.job is .Some(j) {
+                v.row("p", ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, gap: 10.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                    label(mut v, "l", if j.gif is .Some(_) { "Making GIF" } else { "Exporting" }, 12.0, true, ink)
+                    ui.kit.progress_bar(mut v, "bar", (j.i.to_f64() / j.n.to_f64()).to_f32(), 150.0, .Dark)
+                }
+                return
+            }
+            if a.rec is .Some(r) {
+                v.row("time", ui.Box { w: .Fixed { pt: 74.0 }, h: .Fixed { pt: 30.0 }, gap: 7.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                    v.rect("dot", ui.Box { w: .Fixed { pt: 9.0 }, h: .Fixed { pt: 9.0 }, style: v.style(ui.Style { bg: .Some(hex(RED, if r.paused { 0.35 } else { 1.0 })), radius: 4.5 }) })
+                    label(mut v, "t", clock(a.rec_seconds()), 13.0, true, ink)
+                }
+                if r.ending {
+                    v.row("wait", ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => label(mut v, "t", "Saving…", 12.0, true, ink) }
+                    return
+                }
+                icon(mut v, "pause", if r.paused { "play.fill" } else { "pause.fill" }, if r.paused { "Resume" } else { "Pause" }, false, ink, blue, Msg.RecPause)
+                icon(mut v, "stop", "stop.fill", "Stop and save", true, ink, hex(RED, 1.0), Msg.RecStop)
+                sep(mut v, "s")
+                icon(mut v, "again", "arrow.counterclockwise", "Start over", false, ink, blue, Msg.RecRestart)
+                icon(mut v, "bin", "trash", "Stop and delete", false, ink, blue, Msg.RecDiscard)
+            }
+        }
+    }
+}
+
+pub fn draw_scroll(a: App, mut v: ui.View<Msg>) {
+    let .Some(s) = a.scrolling else { return }
+    let ink = hex(WHITE, 0.95)
+    let blue = hex(BLUE, 1.0)
+    v.col("o", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        bar(mut v, "b") { mut v =>
+            v.row("n", ui.Box { w: .Fixed { pt: 172.0 }, h: .Fixed { pt: 30.0 }, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                label(mut v, "t", if s.lost { "Too fast. Scroll back a little" } else { "${s.joiner.height()} px. Scroll the page" }, 12.0, true, if s.lost { hex(0xFFB340, 1.0) } else { ink })
+            }
+            icon(mut v, "auto", "arrow.down.circle", "Scroll by itself", s.auto, ink, blue, Msg.ScrollAuto)
+            icon(mut v, "dir", if s.across { "arrow.left.and.right" } else { "arrow.up.and.down" }, "Switch between vertical and horizontal", s.across, ink, blue, Msg.ScrollAcross)
+            icon(mut v, "done", "checkmark", "Done", true, ink, blue, Msg.ScrollDone)
+            icon(mut v, "x", "xmark", "Cancel", false, ink, blue, Msg.ScrollCancel)
+        }
+    }
+}
+
+/// The outline around the area being recorded or scrolled.
+pub fn draw_edge(a: App, mut v: ui.View<Msg>) {
+    let red = a.rec is .Some(_)
+    v.rect("e", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { border_w: 2.0, border: .Some(hex(if red { RED } else { BLUE }, 0.9)), radius: 3.0 }) })
+}
+
+// ---- Live overlays that belong in the recording
+
+pub fn tint(c: mac.Rgba, a: f64) -> ui.Color { ui.Color.srgb((c.r * 255.0).to_u8(), (c.g * 255.0).to_u8(), (c.b * 255.0).to_u8(), (c.a * a).to_f32()) }
+
+pub fn draw_clicks(a: App, mut v: ui.View<Msg>) {
+    let .Some(r) = a.rec else { return }
+    v.stack("s", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        for i in 0..r.ripples.len() {
+            let p = r.ripples[i]
+            // The ring holds while the button is down, then fades and grows.
+            let gone = if p.up == 0 { 0.0 } else { (a.now - std.num.min(a.now, p.up)).to_f64() / 0.35e9 }
+            if gone >= 1.0 { continue }
+            let size = a.set.click_size * (1.0 + gone * 0.5)
+            let c = tint(a.set.click_color, 0.9 * (1.0 - gone))
+            let st = if a.set.click_fill { ui.Style { bg: .Some(c.scale_alpha(0.55)), radius: (size / 2.0).to_f32() } } else { ui.Style { border_w: 4.0, border: .Some(c), radius: (size / 2.0).to_f32() } }
+            block(mut v, "r$i", mac.Box4 { x: p.x - size / 2.0, y: p.y - size / 2.0, w: size, h: size }, st)
+        }
+    }
+}
+
+pub fn draw_keys(a: App, mut v: ui.View<Msg>) {
+    let .Some(r) = a.rec else { return }
+    v.col("o", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        if r.label.len() > 0 && a.now - std.num.min(a.now, r.label_at) < 1_800_000_000 {
+            let pt = a.set.keys_size.to_f32()
+            let st = v.style(ui.Style { bg: .Some(hex(0x000000, 0.72)), radius: pt * 0.45, pad: ui.Insets.xy(pt * 0.7, pt * 0.35) })
+            v.row("k", ui.Box { w: .Hug, h: .Hug, style: st }) { mut v => label(mut v, "t", r.label, pt, true, hex(WHITE, 1.0)) }
+        }
+    }
+}

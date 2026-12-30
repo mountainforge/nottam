@@ -1,0 +1,364 @@
+/// The menu bar, pasteboard, drag and drop, camera, input monitors and other system services.
+namespace mac
+
+/// The Nottam window titled `title`, as an `NSWindow`.
+pub fn window(title: str) -> Option<Obj> needs { Mac } {
+    let l = Mac.app_windows(app())
+    let found: Option<Obj> = .None
+    // A closed window can linger in the list under the same title, so a visible one wins.
+    for i in 0..Mac.count(l) {
+        let w = Mac.at(l, i)
+        if text(Mac.title(w)) == title { if Mac.is_visible(w) { return .Some(w) }; found = .Some(w) }
+    }
+    found
+}
+
+/// Window numbers of every visible window whose title starts with one of `prefixes`.
+pub fn numbers(prefixes: [str]) -> Vec<i64> needs { Mac } {
+    let out: Vec<i64> = []
+    let l = Mac.app_windows(app())
+    for i in 0..Mac.count(l) {
+        let w = Mac.at(l, i)
+        let t = text(Mac.title(w))
+        for p in prefixes { if t.starts_with(p) { out.push(Mac.window_number(w)) } }
+    }
+    out
+}
+
+pub fn focus(title: str) needs { Mac } {
+    Mac.activate(app(), true)
+    if window(title) is .Some(w) { Mac.make_key(w, .None) }
+}
+
+// ---- Menus
+
+@derive(Copy) pub struct Menu { m: Obj, target: Obj }
+
+pub fn Menu.new(target: Obj) -> Menu needs { Mac } {
+    let m = Mac.init_title(Mac.alloc(cls("NSMenu")), ns("Nottam"))
+    Mac.set_autoenable(m, false)
+    Menu { m, target }
+}
+
+pub fn Menu.clear(m: Menu) needs { Mac } { Mac.clear_menu(m.m) }
+pub fn Menu.line(m: Menu) needs { Mac } { Mac.add_raw_item(m.m, Mac.separator(cls("NSMenuItem"))) }
+
+/// Adds an item that posts `MENU` with `id`. `keys` is a shortcut to show, such as `⇧⌘4`.
+pub fn Menu.item(m: Menu, id: i64, title: str, symbol: str, keys: str, on: bool) needs { Mac } {
+    let shown = if keys.len() > 0 { "$title\t$keys" } else { title.clone() }
+    let i = Mac.add_item(m.m, ns(shown), .Some(sel("menu:")), ns(""))
+    Mac.set_target(i, m.target)
+    Mac.set_tag(i, id)
+    if on { Mac.set_state(i, 1) }
+    if symbol.len() > 0 { Mac.set_image(i, Mac.symbol(cls("NSImage"), ns(symbol), .None)) }
+}
+
+pub fn Menu.sub(m: Menu, title: str, symbol: str, child: Menu) needs { Mac } {
+    let i = Mac.add_item(m.m, ns(title), .None, ns(""))
+    if symbol.len() > 0 { Mac.set_image(i, Mac.symbol(cls("NSImage"), ns(symbol), .None)) }
+    Mac.set_submenu(i, child.m)
+}
+
+@derive(Copy) pub struct StatusItem { item: Obj }
+
+pub fn status_item(m: Menu) -> StatusItem needs { Mac } {
+    let i = Mac.retain(Mac.status_item(Mac.status_bar(cls("NSStatusBar")), -1.0))
+    Mac.set_menu(i, m.m)
+    StatusItem { item: i }
+}
+
+pub fn StatusItem.show(s: StatusItem, symbol: str, label: str) needs { Mac } {
+    if Mac.status_button(s.item) is .Some(b) {
+        let img = Mac.symbol(cls("NSImage"), ns(symbol), .Some(ns("Nottam")))
+        if img is .Some(i) { Mac.set_template(i, true) }
+        Mac.set_image(b, img)
+        Mac.set_title(b, ns(label))
+        Mac.set_image_position(b, 2)
+    }
+}
+
+/// Sends `nottam://` links to `target`.
+pub fn listen_urls(target: Obj) needs { Mac } {
+    Mac.ae_handle(Mac.ae_manager(cls("NSAppleEventManager")), target, sel("url:reply:"), 0x4755524c, 0x4755524c)
+}
+
+/// Reports `REOPEN` when a running Nottam is opened again. AppKit sets its own handler while it
+/// starts, so this has to run after the first turn.
+pub fn listen_reopen(target: Obj) needs { Mac } {
+    Mac.ae_handle(Mac.ae_manager(cls("NSAppleEventManager")), target, sel("reopen:reply:"), 0x61657674, 0x72617070)
+}
+
+/// Brings another app's windows forward.
+pub fn bring_forward(pid: i32) needs { Mac } {
+    if Mac.app_of(cls("NSRunningApplication"), pid) is .Some(x) { let _ = Mac.bring_forward(x, 0) }
+}
+
+/// Whether any mouse button is down.
+pub fn pressing() -> bool needs { Mac } { Mac.pressed_buttons(cls("NSEvent")) != 0 }
+
+// ---- Pasteboard
+
+/// The clipboard. The test tools get one of their own and leave the real one alone.
+priv fn board() -> Obj needs { Mac } {
+    if bundled() { Mac.pasteboard(cls("NSPasteboard")) } else { Mac.pasteboard_named(cls("NSPasteboard"), ns("nottam-tests")) }
+}
+
+pub fn copy_text(s: str) needs { Mac } {
+    let pb = board()
+    let _ = Mac.pb_clear(pb)
+    let _ = Mac.pb_text(pb, ns(s), ns("public.utf8-plain-text"))
+}
+
+/// Copies a file so it pastes as a picture in editors and as a file in Finder.
+pub fn copy_file(path: str) needs { Mac } {
+    let pb = board()
+    let _ = Mac.pb_clear(pb)
+    let a = array()
+    Mac.push(a, file_url(path))
+    if read_pic(path) is .Some(p) {
+        let i = Mac.ns_image(Mac.alloc(cls("NSImage")), p.img, objc.CgSize.new(0.0, 0.0))
+        Mac.push(a, i)
+        Mac.release(i)
+        p.free()
+    }
+    let _ = Mac.pb_write(pb, a)
+}
+
+pub fn paste_pic() -> Option<Pic> needs { Mac } {
+    let pb = board()
+    for t in ["public.png", "public.tiff"] {
+        if Mac.pb_get(pb, ns(t)) is .Some(d) {
+            if Mac.src_data(d, .None) is .Some(s) {
+                let i = Mac.src_image(s, 0, .None)
+                Mac.cf_release(s)
+                if i is .Some(x) { return .Some(Pic.of(x)) }
+            }
+        }
+    }
+    .None
+}
+
+// ---- Drag and drop
+
+/// The view that draws a `ui` window: the last subview of its content view.
+priv fn surface(w: Obj) -> Option<Obj> needs { Mac } {
+    let .Some(v) = Mac.content_view(w) else { return .None }
+    let l = Mac.subviews(v)
+    if Mac.count(l) == 0 { .Some(v) } else { .Some(Mac.at(l, Mac.count(l) - 1)) }
+}
+
+/// Starts dragging the file at `path` out of the window, with `thumb` under the pointer.
+pub fn drag_file(title: str, path: str, thumb: Option<Pic>, target: Obj) -> bool needs { Mac } {
+    let .Some(w) = window(title) else { return false }
+    let .Some(v) = surface(w) else { return false }
+    let .Some(e) = Mac.current_event(app()) else { return false }
+    let kind = Mac.event_type(e)
+    if kind != 1 && kind != 6 { return false }
+    let p = Mac.event_location(e)
+    let item = Mac.drag_item(Mac.alloc(cls("NSDraggingItem")), file_url(path))
+    let tw: f64 = 160.0
+    let th: f64 = 100.0
+    let shown: Option<Obj> = .None
+    if thumb is .Some(t) {
+        th = std.f64.clamp(tw * t.h / t.w, 20.0, 200.0)
+        shown = .Some(Mac.ns_image(Mac.alloc(cls("NSImage")), t.img, objc.CgSize.new(tw, th)))
+    }
+    Mac.drag_frame(item, objc.CgRect.new(p.x - tw / 2.0, p.y - th / 2.0, tw, th), shown)
+    let _ = Mac.drag_begin(v, Mac.array1(cls("NSArray"), item), e, target)
+    Mac.release(item)
+    true
+}
+
+/// Lets files be dropped on the window; each one posts `DROP`.
+pub fn accept_files(title: str) needs { Mac } {
+    let .Some(w) = window(title) else { return }
+    let .Some(v) = surface(w) else { return }
+    let c = Mac.class_of(v)
+    let _ = Mac.add_op(c, sel("draggingEntered:"), Mac.cb_drop_op(), c"Q@:@")
+    let _ = Mac.add_drop(c, sel("performDragOperation:"), Mac.cb_drop(), c"B@:@")
+    Mac.accept_drops(v, Mac.array1(cls("NSArray"), ns("public.file-url")))
+}
+
+pub fn share(title: str, path: str, x: f64, y: f64) needs { Mac } {
+    let .Some(w) = window(title) else { return }
+    let .Some(v) = Mac.content_view(w) else { return }
+    let h = Mac.frame(w).size.height
+    let s = Mac.share_picker(Mac.alloc(cls("NSSharingServicePicker")), Mac.array1(cls("NSArray"), file_url(path)))
+    Mac.share_show(s, objc.CgRect.new(x, h - y, 1.0, 1.0), v, 1)
+}
+
+// ---- Input
+
+/// Watches clicks and, with Accessibility access, keys in every other app.
+@derive(Copy) pub struct Monitors { clicks: Option<Obj>, keys: Option<Obj> }
+
+pub fn watch_input(keys: bool) -> Monitors needs { Mac, objc.BlockRuntime } {
+    let c = cls("NSEvent")
+    let b = Mac.done1() { e => {
+        let (x, y) = mouse()
+        let up = match e { .Some(v) => Mac.event_type(v) == 2 || Mac.event_type(v) == 4, .None => false }
+        send(Note { kind: if up { RELEASED } else { CLICK }, b: x, c: y })
+    } }
+    let m = Mac.global_monitor(c, 0x1e, b)
+    objc.block_release(move b)
+    let k: Option<Obj> = .None
+    if keys {
+        let kb = Mac.done1() { e => {
+            if e is .Some(v) { send(Note { kind: KEY, a: Mac.key_code(v).to_i64(), b: Mac.modifiers(v).to_f64() }) }
+        } }
+        k = Mac.global_monitor(c, 0x400, kb)
+        objc.block_release(move kb)
+    }
+    Monitors { clicks: kept(m), keys: kept(k) }
+}
+
+priv fn kept(o: Option<Obj>) -> Option<Obj> needs { Mac } { match o { .Some(x) => .Some(Mac.retain(x)), .None => .None } }
+
+pub fn Monitors.stop(m: Monitors) needs { Mac } {
+    let c = cls("NSEvent")
+    if m.clicks is .Some(x) { Mac.remove_monitor(c, x); Mac.release(x) }
+    if m.keys is .Some(x) { Mac.remove_monitor(c, x); Mac.release(x) }
+}
+
+pub fn can_control() -> bool needs { Mac } { Mac.ax_trusted() }
+pub fn ask_control() needs { Mac } {
+    let d = dict()
+    Mac.put(d, yes(), ns("AXTrustedCheckOptionPrompt"))
+    let _ = Mac.ax_trusted_ask(d)
+}
+
+/// Scrolls whatever is under the point by `dy` and `dx` pixels.
+pub fn scroll_at(x: f64, y: f64, dy: i32, dx: i32) needs { Mac } {
+    if Mac.scroll_event2(.None, 0, 2, dy, dx, 0) is .Some(e) {
+        Mac.event_at(e, objc.CgPoint.new(x, y))
+        Mac.event_post(0, e)
+        Mac.cf_release(e)
+    }
+}
+
+/// Opens the system colour sampler. `COLOR` follows with a packed 0xRRGGBB, or -1 if cancelled.
+pub fn pick_color() needs { Mac, objc.BlockRuntime } {
+    let b = Mac.done1() { col => {
+        let v: i64 = -1
+        if col is .Some(k) {
+            if Mac.color_in(k, Mac.srgb_space(cls("NSColorSpace"))) is .Some(s) {
+                let r = std.f64.round(Mac.red(s) * 255.0).to_i64()
+                let g = std.f64.round(Mac.green(s) * 255.0).to_i64()
+                let bl = std.f64.round(Mac.blue(s) * 255.0).to_i64()
+                v = r * 65536 + g * 256 + bl
+            }
+        }
+        send(Note { kind: COLOR, a: v })
+    } }
+    Mac.sample_color(make("NSColorSampler"), b)
+    objc.block_release(move b)
+}
+
+// ---- Camera
+
+@derive(Copy) pub struct Camera { session: Obj, layer: Obj }
+
+/// 0 not asked yet, 3 allowed, anything else refused.
+pub fn camera_status() -> i64 needs { Mac } { Mac.cam_status(cls("AVCaptureDevice"), ns("vide")) }
+
+pub fn camera_allowed(kind: str) -> bool needs { Mac, objc.BlockRuntime } {
+    let c = cls("AVCaptureDevice")
+    let st = Mac.cam_status(c, ns(kind))
+    if st == 3 { return true }
+    if st == 0 {
+        let b = Mac.done_bool() { ok => () }
+        Mac.cam_ask(c, ns(kind), b)
+        objc.block_release(move b)
+    }
+    false
+}
+
+/// Shows the default camera inside the window's own layer.
+pub fn open_camera(title: str, size: f64, radius: f64) -> Option<Camera> needs { Mac } {
+    let .Some(w) = window(title) else { return .None }
+    let .Some(v) = Mac.content_view(w) else { return .None }
+    let .Some(root) = Mac.view_layer(v) else { return .None }
+    let .Some(dev) = Mac.cam_device(cls("AVCaptureDevice"), ns("vide")) else { return .None }
+    let .Some(input) = Mac.cam_input(cls("AVCaptureDeviceInput"), dev, .None) else { return .None }
+    let s = make("AVCaptureSession")
+    if !Mac.cam_can(s, input) { Mac.release(s); return .None }
+    Mac.aw_add(s, input)
+    let l = Mac.retain(Mac.cam_layer(cls("AVCaptureVideoPreviewLayer"), s))
+    Mac.cam_gravity(l, ns("AVLayerVideoGravityResizeAspectFill"))
+    Mac.layer_frame(l, objc.CgRect.new(0.0, 0.0, size, size))
+    Mac.layer_radius(l, radius)
+    Mac.layer_mask(l, true)
+    Mac.add_sublayer(root, l)
+    // Above the capture overlay, which sits at the screen saver level.
+    Mac.set_level(w, 1001)
+    // Starting takes a second or more, so it happens off the main thread.
+    Mac.in_background(s, sel("startRunning"), .None)
+    .Some(Camera { session: s, layer: l })
+}
+
+/// Pictures are arriving in the window.
+pub fn Camera.live(c: Camera) -> bool needs { Mac } { Mac.cam_previewing(c.layer) }
+pub fn Camera.running(c: Camera) -> bool needs { Mac } { Mac.cam_running(c.session) }
+
+pub fn Camera.fit(c: Camera, size: f64, radius: f64) needs { Mac } {
+    Mac.layer_frame(c.layer, objc.CgRect.new(0.0, 0.0, size, size))
+    Mac.layer_radius(c.layer, radius)
+}
+
+pub fn Camera.close(c: Camera) needs { Mac } {
+    Mac.in_background(c.session, sel("stopRunning"), .None)
+    Mac.remove_layer(c.layer)
+    Mac.release(c.layer)
+    Mac.release(c.session)
+}
+
+// ---- Misc
+
+pub fn play_shutter() needs { Mac } {
+    let p = "/System/Library/Components/CoreAudio.component/Contents/SharedSupport/SystemSounds/system/Screen Capture.aif"
+    if Mac.sound_file(Mac.alloc(cls("NSSound")), ns(p), true) is .Some(s) { let _ = Mac.play(s) }
+}
+
+pub fn open_link(s: str) needs { Mac } {
+    if Mac.url(cls("NSURL"), ns(s)) is .Some(u) { let _ = Mac.open_url(Mac.workspace(cls("NSWorkspace")), u) }
+}
+
+/// True when running from Nottam.app, which login items and links need.
+pub fn bundled() -> bool needs { Mac } { Mac.bundle_id(Mac.main_bundle(cls("NSBundle"))) is .Some(_) }
+
+pub fn start_at_login(on: bool) needs { Mac } {
+    if !bundled() { return }
+    let s = Mac.login_service(cls("SMAppService"))
+    let _ = if on { Mac.login_on(s, .None) } else { Mac.login_off(s, .None) }
+}
+
+/// Local date and time through `NSDateFormatter`, for file names.
+pub fn stamp(format: str) -> str needs { Mac } {
+    let f = make("NSDateFormatter")
+    Mac.date_format(f, ns(format))
+    let s = text(.Some(Mac.date_string(f, Mac.date(cls("NSDate")))))
+    Mac.release(f)
+    s
+}
+
+/// Virtual key code of the key event being handled, or 255.
+pub fn pressed_key() -> u32 needs { Mac } {
+    let .Some(e) = Mac.current_event(app()) else { return 255 }
+    if Mac.event_type(e) == 10 { Mac.key_code(e).to_u32() } else { 255 }
+}
+
+/// Title of the window under the pointer that belongs to this app, or empty.
+pub fn key_title() -> str needs { Mac } {
+    let n = Mac.window_under(cls("NSWindow"), Mac.mouse_location(cls("NSEvent")), 0)
+    let l = Mac.app_windows(app())
+    for i in 0..Mac.count(l) { let w = Mac.at(l, i); if Mac.window_number(w) == n { return text(Mac.title(w)) } }
+    ""
+}
+
+/// Reads a string that came with a note and lets it go.
+pub fn take_text(bits: i64) -> str needs { Mac } {
+    let .Some(o) = Obj.from_bits(bits) else { return "" }
+    let s = text(.Some(o))
+    Mac.release(o)
+    s
+}

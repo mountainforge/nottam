@@ -1,0 +1,49 @@
+/// On-device text and QR code recognition with Vision.
+namespace mac
+
+pub struct TextBox { pub text: str, pub area: Box4 }
+
+/// Vision answers in fractions from the bottom left; this returns pixels from the top left.
+priv fn boxed(r: objc.CgRect, p: Pic) -> Box4 {
+    Box4 { x: r.origin.x * p.w, y: (1.0 - r.origin.y - r.size.height) * p.h, w: r.size.width * p.w, h: r.size.height * p.h }
+}
+
+priv fn perform(p: Pic, req: Obj) -> Option<Obj> needs { Mac } {
+    let h = Mac.vn_handler(Mac.alloc(cls("VNImageRequestHandler")), p.img, dict())
+    let ok = Mac.vn_perform(h, Mac.array1(cls("NSArray"), req), .None)
+    Mac.release(h)
+    if ok { Mac.vn_results(req) } else { .None }
+}
+
+/// Lines of text in reading order.
+pub fn read_text(p: Pic) -> Vec<TextBox> needs { Mac } {
+    let req = make("VNRecognizeTextRequest")
+    Mac.vn_level(req, 0)
+    Mac.vn_correct(req, true)
+    Mac.vn_auto(req, true)
+    let out: Vec<TextBox> = []
+    if perform(p, req) is .Some(res) {
+        for i in 0..Mac.count(res) {
+            let o = Mac.at(res, i)
+            let top = Mac.vn_top(o, 1)
+            if Mac.count(top) == 0 { continue }
+            out.push(TextBox { text: text(.Some(Mac.vn_string(Mac.at(top, 0)))), area: boxed(Mac.vn_box(o), p) })
+        }
+    }
+    Mac.release(req)
+    out
+}
+
+/// The contents of every QR code and barcode.
+pub fn read_codes(p: Pic) -> Vec<str> needs { Mac } {
+    let req = make("VNDetectBarcodesRequest")
+    let out: Vec<str> = []
+    if perform(p, req) is .Some(res) {
+        for i in 0..Mac.count(res) {
+            let s = text(Mac.vn_payload(Mac.at(res, i)))
+            if s.len() > 0 { out.push(move s) }
+        }
+    }
+    Mac.release(req)
+    out
+}

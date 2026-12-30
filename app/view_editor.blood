@@ -1,0 +1,405 @@
+/// The annotation editor window.
+namespace app
+
+const TOOLS: [core.Tool; 13] = [.Arrow, .Text, .Counter, .Crop, .Box, .Filled, .Ellipse, .Line, .Pencil, .Marker, .Pixelate, .Blur, .Spotlight]
+const ICONS: [str; 13] = ["arrow.up.right", "textformat", "1.circle", "crop", "rectangle", "rectangle.fill", "circle", "line.diagonal", "pencil.and.scribble", "highlighter", "squareshape.split.3x3", "drop.halffull", "flashlight.on.fill"]
+const NAMES: [str; 13] = ["Arrow", "Text", "Counter", "Crop", "Rectangle", "Filled rectangle", "Ellipse", "Line", "Pencil", "Highlighter", "Pixelate", "Blur", "Spotlight"]
+const LETTERS: [str; 13] = ["A", "T", "N", "C", "R", "F", "O", "L", "P", "H", "X", "B", "S"]
+const KEYS: [u32; 13] = [97, 116, 110, 99, 114, 102, 111, 108, 112, 104, 120, 98, 115]
+
+const GROUP_NAMES: [str; 3] = ["Shapes", "Draw", "Hide and highlight"]
+
+/// The tools behind each menu of the toolbar.
+pub fn kin(i: u64) -> Vec<core.Tool> { match i { 0 => [.Box, .Filled, .Ellipse, .Line], 1 => [.Pencil, .Marker], _ => [.Pixelate, .Blur, .Spotlight] } }
+
+priv fn place(t: core.Tool) -> u64 {
+    for i in 0..TOOLS.len() { if TOOLS[i] == t { return i } }
+    0
+}
+
+pub const INKS: [u32; 10] = [0xFF3B30, 0xFF9500, 0xFFCC00, 0x34C759, 0x00C7BE, 0x0A84FF, 0x5E5CE6, 0xFF2D55, 0xFFFFFF, 0x111111]
+
+const NONE: ui.Mods = ui.Mods {}
+const CMD: ui.Mods = ui.Mods { cmd: true }
+const CMD_SHIFT: ui.Mods = ui.Mods { cmd: true, shift: true }
+
+pub fn draw_editor(a: App, id: u64, mut v: ui.View<Msg>) {
+    let .Some(i) = a.editor(id) else { return }
+    let e = a.editors[i]
+    let k = skin(a.set.light)
+    v.stack("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+    v.col("page", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(k.bg) }) }) { mut v =>
+        top(a, e, k, mut v)
+        v.row("mid", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            stage(a, e, k, mut v)
+            panel(a, e, k, mut v)
+        }
+        foot(e, k, mut v)
+    }
+    menus(a, e, k, mut v)
+    }
+    keys(e, mut v)
+}
+
+priv fn keys(e: Editor, mut v: ui.View<Msg>) {
+    let id = e.id
+    v.key(.Char { ch: 122 }, CMD, Msg.Ed(id, .Undo))
+    v.key(.Char { ch: 122 }, CMD_SHIFT, Msg.Ed(id, .Redo))
+    v.key(.Char { ch: 90 }, CMD_SHIFT, Msg.Ed(id, .Redo))
+    v.key(.Char { ch: 99 }, CMD, Msg.Ed(id, .Copy))
+    v.key(.Char { ch: 115 }, CMD, Msg.Ed(id, .Save))
+    v.key(.Char { ch: 115 }, CMD_SHIFT, Msg.Ed(id, .SaveAs))
+    v.key(.Char { ch: 83 }, CMD_SHIFT, Msg.Ed(id, .SaveAs))
+    v.key(.Char { ch: 118 }, CMD, Msg.Ed(id, .Paste))
+    v.key(.Char { ch: 100 }, CMD, Msg.Ed(id, .Duplicate))
+    v.key(.Char { ch: 119 }, CMD, Msg.Ed(id, .Close))
+    v.key(.Char { ch: 48 }, CMD, Msg.Ed(id, .Zoom(1.0)))
+}
+
+priv fn line_style(k: Skin) -> ui.Style { ui.Style { bg: .Some(k.panel), border: .Some(k.line), border_w: 0.0 } }
+
+priv fn top(a: App, e: Editor, k: Skin, mut v: ui.View<Msg>) {
+    let id = e.id
+    // Room for the window buttons on the left.
+    v.row("top", ui.Box { w: .Fill, h: .Fixed { pt: 52.0 }, gap: 3.0, align: .Center, style: v.style(line_style(k)), pad: ui.Insets { left: 84.0, right: 12.0 } }) { mut v =>
+        for i in 0..4u64 {
+            icon(mut v, "t$i", ICONS[i], "${NAMES[i]} (${LETTERS[i]})", e.tool == TOOLS[i], k.ink, k.accent, Msg.Ed(id, .Tool(TOOLS[i])))
+        }
+        v.rect("s0", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 20.0 }, style: v.style(ui.Style { bg: .Some(k.line) }) })
+        for g in 0..3u64 {
+            // The button repeats the group's last tool; the arrow beside it opens the rest.
+            let n = place(e.recent[g])
+            let on = kin(g).contains(e.tool)
+            v.row_at("g", g, ui.Box { w: .Hug, h: .Hug, align: .Center }) { mut v =>
+                icon(mut v, "t", ICONS[n], "${NAMES[n]} (${LETTERS[n]})", on, k.ink, k.accent, Msg.Ed(id, .Tool(TOOLS[n])))
+                opener(mut v, "m", "", "", GROUP_NAMES[g], false, k.ink, k.accent, .Editor(id), "group$g")
+            }
+        }
+        v.spacer("s", .Fill, .Fixed { pt: 1.0 })
+        icon(mut v, "undo", "arrow.uturn.backward", "Undo (⌘Z)", false, if e.undo.len() > 0 { k.ink } else { k.dim.with_alpha(0.4) }, k.accent, Msg.Ed(id, .Undo))
+        icon(mut v, "redo", "arrow.uturn.forward", "Redo (⇧⌘Z)", false, if e.redo.len() > 0 { k.ink } else { k.dim.with_alpha(0.4) }, k.accent, Msg.Ed(id, .Redo))
+        v.rect("s1", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 20.0 }, style: v.style(ui.Style { bg: .Some(k.line) }) })
+        opener(mut v, "add", "photo.badge.plus", "", "Add a picture", false, k.ink, k.accent, .Editor(id), "library")
+        opener(mut v, "img", "crop.rotate", "", "Rotate, flip and resize", false, k.ink, k.accent, .Editor(id), "image")
+        icon(mut v, "prefs", "gearshape", "Settings", false, k.ink, k.accent, Msg.Do(.Settings))
+    }
+}
+
+priv fn menus(a: App, e: Editor, k: Skin, mut v: ui.View<Msg>) {
+    let id = e.id
+    let win: Win = .Editor(id)
+    let room = (e.w, e.h)
+    for g in 0..3u64 {
+        popover(a, win, "group$g", 220.0, room, k, mut v) { mut v =>
+            for t in kin(g) { let n = place(t); item(mut v, "i$n", ICONS[n], NAMES[n], LETTERS[n], e.tool == t, k, Msg.Ed(id, .Tool(t))) }
+        }
+    }
+    popover(a, win, "image", 236.0, room, k, mut v) { mut v =>
+        item(mut v, "rot", "rotate.right", "Rotate right", "", false, k, Msg.Ed(id, .Turn(.Right)))
+        item(mut v, "fh", "arrow.left.and.right.righttriangle.left.righttriangle.right", "Flip horizontally", "", false, k, Msg.Ed(id, .Turn(.FlipH)))
+        item(mut v, "fv", "arrow.up.and.down.righttriangle.up.righttriangle.down", "Flip vertically", "", false, k, Msg.Ed(id, .Turn(.FlipV)))
+        rule(mut v, "r", k)
+        caption(mut v, "h", "Resize to width", k)
+        v.row("rs", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 4.0) }) { mut v =>
+            let b = e.base()
+            let now = e.doc.view_box(b.w, b.h)
+            v.field("w", whole(now.w), e.size_text, ui.FieldSpec { w: .Fixed { pt: 110.0 }, h: .Fixed { pt: 28.0 } }) { move s => Msg.Ed(id, .SizeText(move s)) }
+            push(mut v, "ok", "Resize", false, false, k, Msg.Ed(id, .Resize))
+        }
+    }
+    popover(a, win, "save", 220.0, room, k, mut v) { mut v =>
+        item(mut v, "save", "square.and.arrow.down", "Save", "⌘S", false, k, Msg.Ed(id, .Save))
+        item(mut v, "as", "folder", "Save as…", "⇧⌘S", false, k, Msg.Ed(id, .SaveAs))
+        item(mut v, "proj", "square.stack.3d.up", "Save as a project…", "", false, k, Msg.Ed(id, .Project))
+    }
+    popover(a, win, "library", 384.0, room, k, mut v) { mut v =>
+        let all = a.library()
+        caption(mut v, "h", "Add from your captures", k)
+        if all.len() == 0 { v.row("none", ui.Box { w: .Fill, h: .Fixed { pt: 60.0 }, align: .Center, justify: .Center }) { mut v => label(mut v, "t", "Pictures you capture appear here", 12.0, false, k.dim) } } else {
+            let rows = (all.len() + 2) / 3
+            v.scroll("grid", ui.Box { w: .Fill, h: .Fixed { pt: std.num.min(rows, 4u64).to_f32() * 84.0 }, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                for r in 0..rows {
+                    v.row_ix(r, ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
+                        for i in r * 3..std.num.min(all.len(), r * 3 + 3) {
+                            let it = all[i]
+                            let ratio = if it.h > 0.0 { it.w / it.h } else { 1.6 }
+                            let iw = std.f64.min(106.0, 70.0 * ratio)
+                            v.col_ix(it.id, ui.Box { w: .Fixed { pt: 112.0 }, h: .Fixed { pt: 76.0 }, align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(k.raised), hover_bg: .Some(k.accent.with_alpha(0.5)), radius: 7.0, clip_children: true }) }) { mut v =>
+                                let t = a.tex(win, it.id)
+                                if !t.is_none() { v.image("p", ui.Size { w: iw.to_f32(), h: (iw / ratio).to_f32() }, t) }
+                            }
+                            v.on_click(Msg.Ed(id, .AddItem(it.id)))
+                            tip(mut v, it.name)
+                        }
+                    }
+                }
+            }
+        }
+        rule(mut v, "r", k)
+        item(mut v, "paste", "doc.on.clipboard", "Paste", "⌘V", false, k, Msg.Ed(id, .Paste))
+        item(mut v, "file", "folder", "Choose a file…", "", false, k, Msg.Ed(id, .AddFile))
+    }
+}
+
+priv fn stage(a: App, e: Editor, k: Skin, mut v: ui.View<Msg>) {
+    let id = e.id
+    let (s, w, h) = e.fit()
+    let o = e.origin()
+    let room_w = std.f64.max(e.w - 268.0, w + 40.0)
+    let room_h = std.f64.max(e.h - 108.0, h + 40.0)
+    v.scroll("stage", ui.Box { w: .Fill, h: .Fill }) { mut v => v.col("room", ui.Box { w: .Fixed { pt: room_w.to_f32() }, h: .Fixed { pt: room_h.to_f32() }, align: .Center, justify: .Center }) { mut v =>
+        v.stack("art", ui.Box { w: .Fixed { pt: w.to_f32() }, h: .Fixed { pt: h.to_f32() } }) { mut v =>
+            let t = a.tex(.Editor(id), 0)
+            if !t.is_none() { v.image("p", ui.Size { w: w.to_f32(), h: h.to_f32() }, t) }
+            v.rect("input", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(hex(WHITE, 0.0)) }) })
+            v.on_input { move ev =>
+                let x = ev.x.to_f64()
+                let y = ev.y.to_f64()
+                match move ev.kind {
+                    .Down { clicks, .. } => ui.Reply<Msg>.Send(Msg.Ed(id, .Down(x, y, clicks.to_u64())))
+                    .Move => ui.Reply<Msg>.Send(Msg.Ed(id, .Move(x, y, ev.mods.shift)))
+                    .Up { .. } => ui.Reply<Msg>.Send(Msg.Ed(id, .Up(x, y)))
+                    .Wheel { dy, .. } => if ev.mods.cmd { ui.Reply<Msg>.Send(Msg.Ed(id, .Wheel(dy.to_f64()))) } else { ui.Reply<Msg>.Pass }
+                    .Text { text } => {
+                        if e.typing { ui.Reply<Msg>.Send(Msg.Ed(id, .Type(text.clone()))) } else {
+                            // Single letters pick tools when no text is being typed.
+                            if text.len() == 1 {
+                                let b = text.byte(0).to_u32()
+                                for n in 0..KEYS.len() { if KEYS[n] == b { return ui.Reply<Msg>.Send(Msg.Ed(id, .Tool(TOOLS[n]))) } }
+                            }
+                            ui.Reply<Msg>.Pass
+                        }
+                    }
+                    .Key { key, .. } => if ev.mods.cmd || ev.mods.ctrl { ui.Reply<Msg>.Pass } else {
+                        match key {
+                            // Space is a key, not text, so it has to be let through while typing.
+                            .Space => if e.typing { ui.Reply<Msg>.Send(Msg.Ed(id, .Key(key, ev.mods))) } else { ui.Reply<Msg>.Pass }
+                            .Backspace | .Delete | .Enter | .Escape | .Left | .Right | .Up | .Down => ui.Reply<Msg>.Send(Msg.Ed(id, .Key(key, ev.mods)))
+                            _ => ui.Reply<Msg>.Pass
+                        }
+                    }
+                    _ => ui.Reply<Msg>.Pass
+                }
+            }
+            if e.tool == .Crop { crop_box(e, s, w, h, k, mut v) } else { grips(e, s, o, k, mut v) }
+        }
+    } }
+}
+
+priv fn crop_box(e: Editor, s: f64, w: f64, h: f64, k: Skin, mut v: ui.View<Msg>) {
+    let r = mac.Box4 { x: e.crop.x * s, y: e.crop.y * s, w: e.crop.w * s, h: e.crop.h * s }
+    let dim = ui.Style { bg: .Some(hex(0x000000, 0.55)) }
+    block(mut v, "d0", mac.Box4 { x: 0.0, y: 0.0, w, h: r.y }, dim)
+    block(mut v, "d1", mac.Box4 { x: 0.0, y: r.y + r.h, w, h: h - r.y - r.h }, dim)
+    block(mut v, "d2", mac.Box4 { x: 0.0, y: r.y, w: r.x, h: r.h }, dim)
+    block(mut v, "d3", mac.Box4 { x: r.x + r.w, y: r.y, w: w - r.x - r.w, h: r.h }, dim)
+    block(mut v, "edge", r, ui.Style { border_w: 1.0, border: .Some(hex(WHITE, 0.95)) })
+    for i in 1..3u64 {
+        let f = i.to_f64() / 3.0
+        block(mut v, "gx$i", mac.Box4 { x: r.x + r.w * f, y: r.y, w: 1.0, h: r.h }, ui.Style { bg: .Some(hex(WHITE, 0.3)) })
+        block(mut v, "gy$i", mac.Box4 { x: r.x, y: r.y + r.h * f, w: r.w, h: 1.0 }, ui.Style { bg: .Some(hex(WHITE, 0.3)) })
+    }
+    for i in 0..8u64 { grip(mut v, "h$i", core.handle(r, i), k.accent) }
+}
+
+priv fn grip(mut v: ui.View<Msg>, key: str, p: core.Pt, c: ui.Color) {
+    block(mut v, key, mac.Box4 { x: p.x - 5.0, y: p.y - 5.0, w: 10.0, h: 10.0 }, ui.Style { bg: .Some(hex(WHITE, 1.0)), border_w: 2.0, border: .Some(c), radius: 5.0 })
+}
+
+priv fn onto(p: core.Pt, o: core.Pt, s: f64) -> core.Pt { core.pt((p.x + o.x) * s, (p.y + o.y) * s) }
+
+/// Selection outline and handles over the preview.
+priv fn grips(e: Editor, s: f64, o: core.Pt, k: Skin, mut v: ui.View<Msg>) {
+    // A faint outline says a mark can be picked up.
+    if e.over is .Some(n) { if e.over != e.sel && e.drag == .None { if e.doc.index(n) is .Some(i) {
+        let b = core.bounds(e.doc.marks[i])
+        let p = onto(core.pt(b.x, b.y), o, s)
+        block(mut v, "over", core.grow(mac.Box4 { x: p.x, y: p.y, w: b.w * s, h: b.h * s }, 5.0), ui.Style { border_w: 1.5, border: .Some(k.accent.with_alpha(0.55)), radius: 5.0 })
+    } } }
+    let .Some(i) = e.selected() else { return }
+    let m = e.doc.marks[i]
+    if m.tool == .Arrow || m.tool == .Line || m.tool == .Marker {
+        grip(mut v, "a", onto(m.a, o, s), k.accent)
+        grip(mut v, "b", onto(m.b, o, s), k.accent)
+        if m.tool == .Arrow && m.style == 2 { grip(mut v, "c", onto(core.bend(m, 0.5), o, s), hex(0xFF9500, 1.0)) }
+        return
+    }
+    let b = core.bounds(m)
+    let p = onto(core.pt(b.x, b.y), o, s)
+    let r = core.grow(mac.Box4 { x: p.x, y: p.y, w: b.w * s, h: b.h * s }, 3.0)
+    block(mut v, "sel", r, ui.Style { border_w: 1.0, border: .Some(k.accent), radius: 3.0 })
+    if m.tool != .Text && m.tool != .Counter && m.tool != .Pencil { for n in 0..8u64 { grip(mut v, "h$n", core.handle(mac.Box4 { x: p.x, y: p.y, w: b.w * s, h: b.h * s }, n), k.accent) } }
+}
+
+priv fn heading(mut v: ui.View<Msg>, key: str, s: str, k: Skin) { label(mut v, key, s, 11.5, true, k.dim) }
+
+/// The slider the panels use: a name, its value, and the track.
+pub fn dial(mut v: ui.View<Msg>, key: str, name: str, shown: str, value: f64, lo: f64, hi: f64, w: f32, k: Skin, send: f64 -> Msg) {
+    v.col(key, ui.Box { w: .Fixed { pt: w }, h: .Hug, gap: 5.0 }) { mut v =>
+        v.row("r", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween }) { mut v =>
+            label(mut v, "n", name, 12.0, false, k.ink)
+            label(mut v, "v", shown, 12.0, false, k.dim)
+        }
+        let at = std.f64.clamp((value - lo) / (hi - lo), 0.0, 1.0)
+        v.stack("s", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 18.0 } }) { mut v =>
+            block(mut v, "t", mac.Box4 { x: 0.0, y: 7.0, w: w.to_f64(), h: 4.0 }, ui.Style { bg: .Some(k.ink.with_alpha(0.16)), radius: 2.0 })
+            block(mut v, "f", mac.Box4 { x: 0.0, y: 7.0, w: w.to_f64() * at, h: 4.0 }, ui.Style { bg: .Some(k.accent), radius: 2.0 })
+            block(mut v, "k", mac.Box4 { x: (w.to_f64() - 16.0) * at, y: 1.0, w: 16.0, h: 16.0 }, ui.Style { bg: .Some(hex(WHITE, 1.0)), radius: 8.0, border_w: 1.0, border: .Some(hex(0x000000, 0.12)), shadow_blur: 3.0, shadow_dy: 1.0, shadow_alpha: 0.25 })
+            v.rect("d", ui.Box { w: .Fill, h: .Fill })
+            v.on_drag { d => .Some(send(lo + (hi - lo) * d.ratio_x().to_f64())) }
+        }
+    }
+}
+
+priv fn swatch(mut v: ui.View<Msg>, key: str, c: ui.Color, on: bool, k: Skin, move msg: Msg) {
+    v.rect(key, ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, style: v.style(ui.Style { bg: .Some(c), radius: 12.0, border_w: if on { 3.0 } else { 1.0 }, border: .Some(if on { k.accent } else { k.line }) }) })
+    v.on_click(move msg)
+}
+
+const PANEL: f32 = 236.0
+
+priv fn panel(a: App, e: Editor, k: Skin, mut v: ui.View<Msg>) {
+    let id = e.id
+    let th = theme(a)
+    v.scroll("panel", ui.Box { w: .Fixed { pt: 268.0 }, h: .Fill, gap: 14.0, style: v.style(line_style(k)), pad: ui.Insets.all(16.0) }) { mut v =>
+        if e.tool == .Crop {
+            heading(mut v, "h", "Crop", k)
+            for r in 0..2u64 {
+                v.row_ix(r, ui.Box { w: .Hug, h: .Hug, gap: 4.0 }) { mut v =>
+                    for i in r * 4..std.num.min(r * 4 + 4, 7u64) { chip(mut v, "a$i", "", core.ASPECT_NAMES[i], e.aspect == i, k.ink, k.accent, Msg.Ed(id, .Aspect(i))) }
+                }
+            }
+            label(mut v, "sz", "${whole(e.crop.w)} × ${whole(e.crop.h)} px", 12.0, false, k.dim)
+            v.row("go", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
+                push(mut v, "ok", "Crop", true, false, k, Msg.Ed(id, .CropDone))
+                push(mut v, "no", "Cancel", false, false, k, Msg.Ed(id, .CropCancel))
+            }
+            return
+        }
+        if e.selected() is .Some(i) {
+            v.row("one", ui.Box { w: .Fill, h: .Hug, gap: 2.0, align: .Center }) { mut v =>
+                label(mut v, "n", if e.doc.marks[i].tool == .Picture { "Picture" } else { NAMES[place(e.doc.marks[i].tool)] }, 13.0, true, k.ink)
+                v.spacer("s", .Fill, .Fixed { pt: 1.0 })
+                icon(mut v, "dup", "plus.square.on.square", "Duplicate (⌘D)", false, k.ink, k.accent, Msg.Ed(id, .Duplicate))
+                icon(mut v, "del", "trash", "Delete (⌫)", false, k.ink, k.accent, Msg.Ed(id, .Delete))
+            }
+        }
+        let t = match e.selected() { .Some(i) => e.doc.marks[i].tool, .None => e.tool }
+        if t != .Select && t != .Picture {
+            if t != .Pixelate && t != .Blur && t != .Spotlight {
+                heading(mut v, "hc", "Color", k)
+                for r in 0..2u64 {
+                    v.row_ix(r, ui.Box { w: .Hug, h: .Hug, gap: 10.0 }) { mut v =>
+                        for i in r * 5..r * 5 + 5 { let c = mac.rgb(INKS[i]); swatch(mut v, "c$i", hex(INKS[i], 1.0), e.color == c, k, Msg.Ed(id, .Color(c))) }
+                    }
+                }
+                v.row("fav", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    icon(mut v, "pick", "eyedropper", "Pick a color from the screen", false, k.ink, k.accent, Msg.Ed(id, .Sampler))
+                    icon(mut v, "keep", "plus", "Keep this color", false, k.ink, k.accent, Msg.Ed(id, .KeepColor))
+                    for i in 0..std.num.min(a.set.colors.len(), 5u64) { let c = a.set.colors[i]; swatch(mut v, "f$i", tint(c, 1.0), e.color == c, k, Msg.Ed(id, .Color(c))) }
+                }
+            }
+            let names: Vec<str> = []
+            match t { .Arrow => { for s in core.ARROWS { names.push(s.clone()) } }, .Text => { for s in core.TEXTS { names.push(s.clone()) } }, .Blur => { for s in core.BLURS { names.push(s.clone()) } }, _ => () }
+            if names.len() > 0 {
+                heading(mut v, "hs", "Style", k)
+                for r in 0..(names.len() + 2) / 3 {
+                    v.row_at("sty", r, ui.Box { w: .Hug, h: .Hug, gap: 4.0 }) { mut v =>
+                        for i in r * 3..std.num.min(r * 3 + 3, names.len()) { chip(mut v, "s$i", "", names[i], e.style == i, k.ink, k.accent, Msg.Ed(id, .Style(i))) }
+                    }
+                }
+            }
+            if t != .Filled {
+                dial(mut v, "wd", if t == .Text || t == .Counter { "Size" } else if t == .Pixelate || t == .Blur { "Strength" } else if t == .Spotlight { "Corner radius" } else { "Thickness" }, whole(e.width), e.width, 1.0, 40.0, PANEL, k) { x => Msg.Ed(id, .Width(x)) }
+            }
+            if t == .Marker { toggle(mut v, "sm", "Match text height", a.set.smart_marker, prefs(a.set) { mut n => n.smart_marker = !n.smart_marker }, k) }
+            ui.kit.divider_h(mut v, "dv", th)
+        }
+        backdrop(mut v, e.doc.back, k, a.set.light, id)
+        if e.doc.back.on {
+            v.row("looks", ui.Box { w: .Hug, h: .Hug, gap: 4.0 }) { mut v =>
+                icon(mut v, "sv", "bookmark", "Save this look", false, k.ink, k.accent, Msg.Ed(id, .SaveLook))
+                for i in 0..std.num.min(a.set.looks.len(), 4u64) { chip(mut v, "l$i", "", "${i + 1}", false, k.ink, k.accent, Msg.Ed(id, .Look(i))) }
+            }
+        }
+    }
+}
+
+/// A message with one thing changed about the backdrop, for editor `id`, or the studio when it is 0.
+priv fn ask(id: u64, b: core.Backdrop, change: (mut core.Backdrop) -> ()) -> Msg {
+    let n = b.clone()
+    change(mut n)
+    if id == 0 { Msg.Studio(.Back(move n)) } else { Msg.Ed(id, .Back(move n)) }
+}
+
+/// The background controls, shared by the editor and the studio.
+pub fn backdrop(mut v: ui.View<Msg>, b: core.Backdrop, k: Skin, light: bool, id: u64) {
+    let th: ui.tokens.Theme = if light { .Light } else { .Dark }
+    let still = id != 0
+    toggle(mut v, "bg", "Background", b.on, ask(id, b, { mut n => n.on = !n.on }), k)
+    if !b.on { return }
+    for r in 0..4u64 {
+        v.row_at("pre", r, ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
+            for i in r * 5..r * 5 + 5 {
+                let p = core.PRESETS[i]
+                let on = b.fill == .Gradient && b.preset == i
+                v.rect("p$i", ui.Box { w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 26.0 }, style: v.style(ui.Style { radius: 6.0, border_w: if on { 2.5 } else { 1.0 }, border: .Some(if on { k.accent } else { k.line }), gradient: .Some(ui.Gradient { from: hex(p.from, 1.0), to: hex(p.to, 1.0) }), bg: .Some(hex(p.mid, 1.0)) }) })
+                v.on_click(ask(id, b, { mut n => { n.fill = .Gradient; n.preset = i } }))
+            }
+        }
+    }
+    v.row("kinds", ui.Box { w: .Hug, h: .Hug, gap: 4.0 }) { mut v =>
+        if still {
+            chip(mut v, "wall", "", "Desktop", b.fill == .Wallpaper, k.ink, k.accent, ask(id, b, { mut n => n.fill = .Wallpaper }))
+        }
+        chip(mut v, "pic", "", "Picture", b.fill == .Picture, k.ink, k.accent, if still { Msg.Ed(id, .Art) } else { Msg.Studio(.Art) })
+        chip(mut v, "col", "", "Plain", b.fill == .Color, k.ink, k.accent, ask(id, b, { mut n => n.fill = .Color }))
+        if still { chip(mut v, "clr", "", "None", b.fill == .Clear, k.ink, k.accent, ask(id, b, { mut n => n.fill = .Clear })) }
+    }
+    if b.fill == .Color {
+        v.row("cols", ui.Box { w: .Hug, h: .Hug, gap: 7.0 }) { mut v =>
+            for i in 0..INKS.len() { if i > 1 { let c = mac.rgb(INKS[i]); swatch(mut v, "b$i", hex(INKS[i], 1.0), b.color == c, k, ask(id, b, { mut n => n.color = c })) } }
+        }
+    }
+    dial(mut v, "pad", "Padding", "${whole(b.pad * 100.0)}%", b.pad, 0.0, 0.3, PANEL, k) { x => ask(id, b, { mut n => n.pad = x }) }
+    dial(mut v, "rad", "Corners", whole(b.radius), b.radius, 0.0, 40.0, PANEL, k) { x => ask(id, b, { mut n => n.radius = x }) }
+    dial(mut v, "sh", "Shadow", "${whole(b.shadow * 100.0)}%", b.shadow, 0.0, 1.0, PANEL, k) { x => ask(id, b, { mut n => n.shadow = x }) }
+    heading(mut v, "ha", "Shape", k)
+    for r in 0..2u64 {
+        v.row_at("asp", r, ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
+            for i in r * 4..std.num.min(r * 4 + 4, 7u64) { chip(mut v, "a$i", "", core.ASPECT_NAMES[i], b.aspect == i, k.ink, k.accent, ask(id, b, { mut n => n.aspect = i })) }
+        }
+    }
+    v.row("al", ui.Box { w: .Hug, h: .Hug, gap: 14.0, align: .Center }) { mut v =>
+        v.col("g", ui.Box { w: .Hug, h: .Hug, gap: 3.0 }) { mut v =>
+            for r in 0..3u64 { v.row_ix(r, ui.Box { w: .Hug, h: .Hug, gap: 3.0 }) { mut v =>
+                for c in 0..3u64 {
+                    let n9 = r * 3 + c
+                    v.rect("x$c", ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 14.0 }, style: v.style(ui.Style { radius: 3.0, bg: .Some(if b.align == n9 { k.accent } else { k.raised }), hover_bg: .Some(k.accent.with_alpha(0.5)) }) })
+                    v.on_click(ask(id, b, { mut n => n.align = n9 }))
+                }
+            } }
+        }
+        if still { toggle(mut v, "bal", "Auto balance", b.balance, ask(id, b, { mut n => n.balance = !n.balance }), k) }
+    }
+}
+
+priv fn foot(e: Editor, k: Skin, mut v: ui.View<Msg>) {
+    let id = e.id
+    v.row("foot", ui.Box { w: .Fill, h: .Fixed { pt: 56.0 }, gap: 8.0, align: .Center, style: v.style(line_style(k)), pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+        let l = core.out_size(e.doc, e.pics)
+        let (s, _, _) = e.fit()
+        label(mut v, "sz", "${whole(l.w)} × ${whole(l.h)} px   ${whole(s * 200.0)}%", 12.0, false, k.dim)
+        icon(mut v, "fit", "arrow.up.left.and.down.right.magnifyingglass", "Fit to the window (⌘0)", false, k.ink, k.accent, Msg.Ed(id, .Zoom(1.0)))
+        v.spacer("s", .Fill, .Fixed { pt: 1.0 })
+        // Dragging this out drops the finished picture into another app.
+        face(mut v, "drag", "arrow.up.and.down.and.arrow.left.and.right", "", false, false, k.ink, k.accent)
+        v.on_drag { d => if d.kind == .Start { Option<Msg>.Some(Msg.Ed(id, .Drag)) } else { Option<Msg>.None } }
+        tip(mut v, "Drag this into another app to drop the picture there")
+        icon(mut v, "pin", "pin", "Pin: keep the picture floating above other windows", false, k.ink, k.accent, Msg.Ed(id, .Pin))
+        v.stack("sh", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 } }) { mut v => icon(mut v, "share", "square.and.arrow.up", "Share", false, k.ink, k.accent, Msg.Ed(id, .Share(e.w - 156.0, e.h - 44.0))) }
+        opener(mut v, "save", "", "Save", "Save a picture or a project", true, k.ink, k.raised, .Editor(id), "save")
+        chip(mut v, "copy", "", "Copy", true, hex(WHITE, 1.0), k.accent, Msg.Ed(id, .Copy))
+        tip(mut v, "Copy and close (⌘C)")
+    }
+}

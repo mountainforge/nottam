@@ -1,0 +1,222 @@
+/// Which windows exist, where they are, and what draws in each.
+namespace app
+
+/// AppKit measures from the bottom left of the first display.
+priv fn spot(r: mac.Box4, ph: f64) -> Option<ui.app.Point> { .Some(ui.app.Point { x: r.x.to_f32(), y: (ph - r.y - r.h).to_f32() }) }
+priv fn size(r: mac.Box4) -> ui.Size { ui.Size { w: r.w.to_f32(), h: r.h.to_f32() } }
+
+priv fn hud(r: mac.Box4, ph: f64, through: bool, level: ui.WindowLevel, cap: u64) -> ui.app.WindowSpec {
+    ui.app.WindowSpec { kind: .OverlayHud { size: size(r), origin: spot(r, ph), ignores_mouse: through, level }, capacity: cap }
+}
+
+priv fn page(a: App, w: f32, h: f32, min_w: f32, min_h: f32) -> ui.app.WindowSpec {
+    ui.app.WindowSpec { kind: .Standard { initial_size: ui.Size { w, h }, min: .Some(ui.Size { w: min_w, h: min_h }), toolbar: .Unified }, theme: theme(a), capacity: 4096 }
+}
+
+/// A box of `w` by `h` placed in a corner of `r`.
+pub fn corner(r: mac.Box4, c: core.Corner, w: f64, h: f64, gap: f64) -> mac.Box4 {
+    let left = c == .BottomLeft || c == .TopLeft
+    let top = c == .TopLeft || c == .TopRight
+    mac.Box4 { x: if left { r.x + gap } else { r.x + r.w - w - gap }, y: if top { r.y + gap } else { r.y + r.h - h - gap }, w, h }
+}
+
+/// A control bar just under `r`, or above it when there is no room.
+priv fn beside(d: mac.Display, r: mac.Box4, w: f64, h: f64) -> mac.Box4 {
+    let v = d.visible
+    let x = std.f64.clamp(d.area.x + r.x + r.w / 2.0 - w / 2.0, v.x + 8.0, std.f64.max(v.x + 8.0, v.x + v.w - w - 8.0))
+    let y = d.area.y + r.y + r.h + 10.0
+    if y + h > v.y + v.h { y = std.f64.max(v.y + 8.0, d.area.y + r.y - h - 10.0) }
+    if y + h > v.y + v.h || (r.h > v.h * 0.9) { y = v.y + v.h - h - 12.0 }
+    mac.Box4 { x, y, w, h }
+}
+
+pub fn App.windows(a: App, ph: f64, mut sh: ui.app.Shell<Win, Msg>) {
+    sh.fd(mac.NOTE_IN, Msg.Notes)
+    sh.on_quit(Msg.Quit)
+    if a.beat() > 0 { sh.every("beat", std.time.millis(a.beat()), Msg.Tick) }
+    sh.every("sweep", std.time.millis(3_600_000), Msg.Sweep)
+    // An invisible window that owns the global shortcuts.
+    sh.window_with(.Anchor, title(.Anchor), hud(mac.Box4 { x: 0.0, y: ph - 1.0, w: 1.0, h: 1.0 }, ph, true, .Normal, 256))
+    if a.shade is .Some(s) {
+        for i in 0..s.shots.len() { sh.window_with(.Shade(i), title(.Shade(i)), hud(s.shots[i].d.area, ph, false, .ScreenSaver, 1024)) }
+    }
+    if a.cards.len() > 0 && !a.hide_cards && a.shade is .None {
+        let (w, h) = cards_size(a)
+        sh.window_with(.Cards, title(.Cards), hud(corner(a.card_on.visible, a.set.corner, w, h, 4.0), ph, false, .Floating, 2048))
+    }
+    for p in a.pins {
+        sh.window_with(.Pin(p.id), title(.Pin(p.id)), ui.app.WindowSpec { kind: .FloatingPanel { size: size(p.at), origin: spot(p.at, ph) } })
+        sh.on_close(Msg.Pin(p.id, .Close))
+    }
+    for e in a.editors {
+        let id = e.id
+        sh.window_with(.Editor(id), title(.Editor(id)), page(a, 1080.0, 720.0, 940.0, 560.0))
+        sh.on_close(Msg.Ed(id, .Close))
+        sh.on_change { i => Msg.Ed(id, .Sized(i.w.to_f64(), i.h.to_f64())) }
+    }
+    if a.show_settings {
+        sh.window_with(.Settings, title(.Settings), page(a, 700.0, 600.0, 700.0, 420.0))
+        sh.on_close(Msg.CloseSettings)
+    }
+    if a.show_history {
+        sh.window_with(.History, title(.History), page(a, 892.0, 620.0, 480.0, 360.0))
+        sh.on_close(Msg.Hist(.Close))
+    }
+    if a.studio is .Some(_) {
+        sh.window_with(.Studio, title(.Studio), page(a, 1120.0, 740.0, 860.0, 560.0))
+        sh.on_close(Msg.Studio(.Close))
+        sh.on_change { i => Msg.Studio(.Sized(i.w.to_f64(), i.h.to_f64())) }
+    }
+    if a.rec is .Some(r) {
+        let g = mac.Box4 { x: r.d.area.x + r.area.x, y: r.d.area.y + r.area.y, w: r.area.w, h: r.area.h }
+        sh.window_with(.Edge, title(.Edge), hud(core.grow(g, 3.0), ph, true, .Status, 256))
+        sh.window_with(.Bar, title(.Bar), hud(beside(r.d, r.area, 330.0, 56.0), ph, false, .PopUp, 512))
+        if a.set.clicks && !a.set.studio { sh.window_with(.Clicks, title(.Clicks), hud(r.d.area, ph, true, .PopUp, 512)) }
+        if a.set.show_keys {
+            let w = std.f64.min(g.w, 700.0)
+            let h = a.set.keys_size * 2.4
+            let y = if a.set.keys_top { g.y + 24.0 } else { g.y + g.h - h - 24.0 }
+            sh.window_with(.Keys, title(.Keys), hud(mac.Box4 { x: g.x + (g.w - w) / 2.0, y, w, h }, ph, true, .PopUp, 256))
+        }
+    } else if a.job is .Some(_) {
+        let v = a.card_on.visible
+        sh.window_with(.Bar, title(.Bar), hud(mac.Box4 { x: v.x + v.w / 2.0 - 165.0, y: v.y + v.h - 72.0, w: 330.0, h: 56.0 }, ph, false, .PopUp, 512))
+    }
+    if a.cam_spot() is .Some(b) { sh.window_with(.Camera, title(.Camera), hud(b, ph, true, .ScreenSaver, 256)) }
+    if a.scrolling is .Some(s) {
+        let g = mac.Box4 { x: s.d.area.x + s.area.x, y: s.d.area.y + s.area.y, w: s.area.w, h: s.area.h }
+        sh.window_with(.Edge, title(.Edge), hud(core.grow(g, 3.0), ph, true, .Status, 256))
+        sh.window_with(.Scroll, title(.Scroll), hud(beside(s.d, s.area, 500.0, 56.0), ph, false, .PopUp, 512))
+    }
+    if a.count is .Some(c) {
+        let v = c.d.area
+        sh.window_with(.Count, title(.Count), hud(mac.Box4 { x: v.x + v.w / 2.0 - 60.0, y: v.y + v.h / 2.0 - 60.0, w: 120.0, h: 120.0 }, ph, false, .PopUp, 256))
+    }
+    if a.tip_box is .Some(b) { sh.window_with(.Tip, title(.Tip), hud(b, ph, true, .ScreenSaver, 256)) }
+    if a.toast.len() > 0 {
+        let v = a.card_on.visible
+        sh.window_with(.Toast, title(.Toast), hud(mac.Box4 { x: v.x + v.w / 2.0 - 300.0, y: v.y + 24.0, w: 600.0, h: 60.0 }, ph, true, .PopUp, 256))
+    }
+}
+
+/// The keys the overlay listens for: their hotkey numbers are 100 plus the position here.
+pub const SHADE_KEYS: [u32; 20] = [53, 36, 49, 123, 124, 126, 125, 51, 7, 255, 29, 18, 19, 20, 21, 23, 22, 26, 28, 25]
+
+pub fn App.draw(a: App, w: Win, mut v: ui.View<Msg>) {
+    match w {
+        .Anchor => {
+            v.rect("r", ui.Box { w: .Fill, h: .Fill })
+            for i in 0..core.BOUND.len() { v.key(.Hotkey { id: i.to_u32() }, ui.Mods {}, Msg.Do(core.BOUND[i])) }
+            for i in 0..SHADE_KEYS.len() { v.key(.Hotkey { id: 100 + i.to_u32() }, ui.Mods {}, Msg.Shade(0, .Key(i))) }
+        }
+        .Shade(i) => draw_shade(a, i, mut v)
+        .Cards => draw_cards(a, mut v)
+        .Pin(i) => draw_pin(a, i, mut v)
+        .Editor(i) => draw_editor(a, i, mut v)
+        .Settings => draw_settings(a, mut v)
+        .History => draw_history(a, v.vp().w.to_f64(), mut v)
+        .Bar => draw_bar(a, mut v)
+        .Edge => draw_edge(a, mut v)
+        .Clicks => draw_clicks(a, mut v)
+        .Keys => draw_keys(a, mut v)
+        .Camera => draw_camera(a, mut v)
+        .Studio => draw_studio_window(a, mut v)
+        .Toast => draw_toast(a, mut v)
+        .Count => draw_count(a, mut v)
+        .Tip => draw_tip(a, mut v)
+        .Scroll => draw_scroll(a, mut v)
+    }
+}
+
+/// Work that needs the real windows: pictures, shortcuts, focus and the camera. Runs once per turn.
+pub fn App.sync(mut a: App, mut r: ui.app.Runner<Win, Msg>) needs { mac.Mac, objc.BlockRuntime, std.sys.Fs, std.sys.Clock, ui.WindowHost } {
+    a.now = r.now_ns()
+    while a.gone.len() > 0 { let w = a.gone.pop() catch { _ => break }; a.forget(w) }
+    a.draw_editors()
+    a.draw_studio()
+    let cam_open = r.is_open(.Camera)
+    let cam_was = a.cam_live
+    a.keep_camera(cam_open)
+    if a.cam_live != cam_was && cam_open { r.invalidate(.Camera); r.wake_now() }
+    a.draw_still()
+    if a.show_history { let l = a.shown_items(); a.load_thumbs(.History, l) }
+    let shelf: Option<Win> = .None
+    if a.pop is .Some(p) { if p.name == "library" { shelf = .Some(p.win) } }
+    if shelf is .Some(w) { let l = a.library(); a.load_thumbs(w, l) }
+    if a.job is .Some(_) { a.work() }
+
+    // Pictures wait here until their window is open.
+    let left: Vec<Upload> = []
+    let queue = std.mem.take(mut a.uploads)
+    for u in queue {
+        if !r.is_open(u.win) { left.push(u.clone()); continue }
+        let old = a.tex(u.win, u.key)
+        let made = ui.ImageId.none()
+        let _ = r.with_window(u.win) { mut w => made = w.replace_image(old, u.px, u.w, u.h) }
+        if made.is_none() { continue }
+        let t = Tex { win: u.win, key: u.key, id: made, w: u.w.to_f64(), h: u.h.to_f64() }
+        a.texes.retain { x => !(x.win == u.win && x.key == u.key) }
+        a.live.retain { x => !(x.win == u.win && x.key == u.key) }
+        a.texes.push(t)
+        a.live.push(t)
+        r.invalidate(u.win)
+    }
+    a.uploads = move left
+    // Free pictures nothing refers to any more.
+    let kept: Vec<Tex> = []
+    for t in a.live {
+        let used = false
+        for x in a.texes { if x.win == t.win && x.key == t.key && x.id == t.id { used = true } }
+        if used { kept.push(t) } else { let _ = r.with_window(t.win) { mut w => w.release_image(t.id) } }
+    }
+    a.live = move kept
+
+    if a.rekey && r.is_open(.Anchor) {
+        a.rekey = false
+        let set = a.set.clone()
+        let quiet = a.catching is .Some(_)
+        let up = a.shade is .Some(_)
+        let taken = ""
+        let _ = r.with_window(.Anchor) { mut w =>
+            for i in 0..core.BOUND.len() {
+                let _ = w.unregister_hotkey(i.to_u32())
+                let k = set.keys[i]
+                if k.code != 255 && !quiet && !up {
+                    if !w.register_hotkey(i.to_u32(), k.code, ui.Mods { cmd: k.cmd, shift: k.shift, opt: k.opt, ctrl: k.ctrl }) { taken = k.show() }
+                }
+            }
+            for i in 0..SHADE_KEYS.len() {
+                let _ = w.unregister_hotkey(100 + i.to_u32())
+                if up && SHADE_KEYS[i] != 255 { let _ = w.register_hotkey(100 + i.to_u32(), SHADE_KEYS[i], ui.Mods {}) }
+            }
+        }
+        if taken.len() > 0 { a.say("$taken is used by another app") }
+    }
+    if a.remenu { a.remenu = false; a.build_menu(); a.show_status() }
+
+    let wait: Vec<Win> = []
+    let fresh = std.mem.take(mut a.fresh)
+    for w in fresh {
+        if !r.is_open(w) { if a.wanted(w) { wait.push(w) }; continue }
+        match w {
+            .Editor(_) => { mac.focus(title(w)); mac.accept_files(title(w)) }
+            .Settings | .History | .Studio => mac.focus(title(w))
+            _ => ()
+        }
+    }
+    a.fresh = move wait
+    if a.uploads.len() > 0 || a.fresh.len() > 0 || a.job is .Some(_) { r.wake_now() }
+    if a.quit { r.request_quit() }
+}
+
+/// Whether a window that is not open yet is still going to open.
+priv fn App.wanted(a: App, w: Win) -> bool {
+    match w {
+        .Editor(i) => a.editor(i) is .Some(_)
+        .Pin(i) => a.pin(i) is .Some(_)
+        .Settings => a.show_settings
+        .History => a.show_history
+        .Studio => a.studio is .Some(_)
+        _ => false
+    }
+}

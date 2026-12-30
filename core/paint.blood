@@ -1,0 +1,305 @@
+/// Draws a document. The editor preview and the exported file both come from `paint`.
+namespace core
+
+/// A redacted patch kept between frames, since blurring is slow to redo while dragging.
+@derive(Copy) pub struct Patch { pub id: u64, pub area: mac.Box4, pub key: f64, pub style: u64, pub base: u64, pub pic: mac.Pic }
+
+pub struct Patches { pub items: Vec<Patch> = [] }
+
+pub fn Patches.clear(mut p: Patches) needs { mac.Mac } {
+    for x in p.items { x.pic.free() }
+    p.items.clear()
+}
+
+/// Pixel size of the finished picture.
+pub fn out_size(d: Doc, pics: [mac.Pic]) -> Layout {
+    let v = d.view_box(pics[d.base].w, pics[d.base].h)
+    let l = layout(d.back, v.w, v.h)
+    l
+}
+
+priv fn fill_back(c: mac.Canvas, b: Backdrop, w: f64, h: f64, art: Option<mac.Pic>) needs { mac.Mac } {
+    match b.fill {
+        .Clear => ()
+        .Color => c.fill_rect(0.0, 0.0, w, h, b.color)
+        .Wallpaper | .Picture if art is .Some(_) => {
+            if art is .Some(p) {
+                let k = std.f64.max(w / p.w, h / p.h)
+                c.image(p, (w - p.w * k) / 2.0, (h - p.h * k) / 2.0, p.w * k, p.h * k)
+            }
+        }
+        _ => {
+            let p = PRESETS[std.num.min(b.preset, 19u64)]
+            c.gradient(0.0, 0.0, w, h, [mac.rgb(p.from), mac.rgb(p.mid), mac.rgb(p.to)], p.angle)
+        }
+    }
+}
+
+/// Draws the backdrop, then calls `inside` clipped to the rounded screenshot area.
+pub fn frame_in(c: mac.Canvas, b: Backdrop, l: Layout, w: f64, h: f64, k: f64, art: Option<mac.Pic>, inside: () -> ()) needs { mac.Mac } {
+    if !b.on { inside(); return }
+    mac.Mac.save(c.ctx)
+    mac.Mac.begin(c.ctx)
+    mac.Mac.add_rect(c.ctx, objc.CgRect.new(0.0, 0.0, l.w, l.h))
+    mac.Mac.clip(c.ctx)
+    fill_back(c, b, l.w, l.h, art)
+    let r = b.radius * std.f64.max(1.0, std.f64.max(w, h) / 1000.0)
+    if b.shadow > 0.0 {
+        let blur = std.f64.max(w, h) * 0.04 * b.shadow * 2.0
+        c.shadow(blur * k, blur * 0.4 * k, mac.Rgba { a: 0.35 + b.shadow * 0.4 })
+        c.fill_round(l.x, l.y, w, h, r, mac.Rgba { r: 0.1, g: 0.1, b: 0.1 })
+        c.shadow(0.0, 0.0, mac.Rgba {})
+    }
+    mac.Mac.begin(c.ctx)
+    c.round_path(l.x, l.y, w, h, r)
+    mac.Mac.clip(c.ctx)
+    inside()
+    mac.Mac.restore(c.ctx)
+}
+
+/// Draws the document at `k` output pixels per picture pixel. `skip` leaves one mark out.
+pub fn paint(c: mac.Canvas, d: Doc, pics: [mac.Pic], art: Option<mac.Pic>, k: f64, mut patches: Patches) needs { mac.Mac } {
+    let base = pics[d.base]
+    let v = d.view_box(base.w, base.h)
+    let l = layout(d.back, v.w, v.h)
+    mac.Mac.save(c.ctx)
+    mac.Mac.scale(c.ctx, k, k)
+    frame_in(c, d.back, l, v.w, v.h, k, art) { =>
+        mac.Mac.save(c.ctx)
+        mac.Mac.begin(c.ctx)
+        mac.Mac.add_rect(c.ctx, objc.CgRect.new(l.x, l.y, v.w, v.h))
+        mac.Mac.clip(c.ctx)
+        mac.Mac.translate(c.ctx, l.x - v.x, l.y - v.y)
+        c.image(base, 0.0, 0.0, base.w, base.h)
+        // Redactions sit under every other mark, and the spotlight dims both.
+        for m in d.marks { if m.tool == .Pixelate || m.tool == .Blur { redact(c, m, d.base, base, mut patches) } }
+        spotlight(c, d, base)
+        for m in d.marks { mark(c, m, pics, k) }
+        mac.Mac.restore(c.ctx)
+    }
+    mac.Mac.restore(c.ctx)
+}
+
+priv fn redact(c: mac.Canvas, m: Mark, bix: u64, base: mac.Pic, mut patches: Patches) needs { mac.Mac } {
+    let r = within(bounds(m), mac.Box4 { x: 0.0, y: 0.0, w: base.w, h: base.h })
+    if r.w < 2.0 || r.h < 2.0 { return }
+    let style = m.style + (if m.tool == .Blur { 10 } else { 0 })
+    let hit: Option<u64> = .None
+    for i in 0..patches.items.len() { if patches.items[i].id == m.id { hit = .Some(i) } }
+    if hit is .Some(i) {
+        let p = patches.items[i]
+        if p.area == r && p.key == m.width && p.style == style && p.base == bix { c.image(p.pic, r.x, r.y, r.w, r.h); return }
+        p.pic.free()
+        let _ = patches.items.remove(i) catch { _ => p }
+    }
+    let .Some(part) = base.crop(r.x, r.y, r.w, r.h) else { return }
+    let w = part.w.to_u64()
+    let h = part.h.to_u64()
+    let px = part.pixels()
+    part.free()
+    let cell = (6.0 + m.width * 2.0).to_u64()
+    let done = if m.tool == .Pixelate { pixelate(px, w, h, cell, m.id * 7919 + 17) } else if m.style == 1 {
+        // Secure blur smooths blocks that already lost the original, so sharpening finds nothing.
+        blur(pixelate(px, w, h, cell * 2, m.id * 7919 + 17), w, h, cell)
+    } else { blur(px, w, h, cell) }
+    if mac.from_pixels(w, h, done) is .Some(p) {
+        c.image(p, r.x, r.y, r.w, r.h)
+        patches.items.push(Patch { id: m.id, area: r, key: m.width, style, base: bix, pic: p })
+    }
+}
+
+priv fn spotlight(c: mac.Canvas, d: Doc, base: mac.Pic) needs { mac.Mac } {
+    let any = false
+    for m in d.marks { if m.tool == .Spotlight { any = true } }
+    if !any { return }
+    mac.Mac.begin_layer(c.ctx, .None)
+    c.fill_rect(0.0, 0.0, base.w, base.h, mac.Rgba { a: 0.6 })
+    mac.Mac.blend(c.ctx, 16)
+    for m in d.marks {
+        if m.tool != .Spotlight { continue }
+        let r = bounds(m)
+        c.fill_round(r.x, r.y, r.w, r.h, m.width * 1.5, mac.Rgba {})
+    }
+    mac.Mac.blend(c.ctx, 0)
+    mac.Mac.end_layer(c.ctx)
+}
+
+priv fn segment(c: mac.Canvas, a: Pt, b: Pt) needs { mac.Mac } {
+    mac.Mac.begin(c.ctx)
+    mac.Mac.move_to(c.ctx, a.x, a.y)
+    mac.Mac.line_to(c.ctx, b.x, b.y)
+    mac.Mac.stroke(c.ctx)
+}
+
+/// A solid arrow head with its tip at `tip`, pointing away from `from`.
+priv fn head(c: mac.Canvas, from: Pt, tip: Pt, size: f64) needs { mac.Mac } {
+    let t = std.f64.atan2(tip.y - from.y, tip.x - from.x)
+    mac.Mac.begin(c.ctx)
+    mac.Mac.move_to(c.ctx, tip.x, tip.y)
+    mac.Mac.line_to(c.ctx, tip.x - std.f64.cos(t - 0.5) * size, tip.y - std.f64.sin(t - 0.5) * size)
+    mac.Mac.line_to(c.ctx, tip.x - std.f64.cos(t) * size * 0.72, tip.y - std.f64.sin(t) * size * 0.72)
+    mac.Mac.line_to(c.ctx, tip.x - std.f64.cos(t + 0.5) * size, tip.y - std.f64.sin(t + 0.5) * size)
+    mac.Mac.close(c.ctx)
+    mac.Mac.fill(c.ctx)
+}
+
+priv fn toward(from: Pt, to: Pt, back: f64) -> Pt {
+    let d = std.f64.max(0.001, from.dist(to))
+    let k = std.f64.max(0.0, d - back) / d
+    Pt { x: from.x + (to.x - from.x) * k, y: from.y + (to.y - from.y) * k }
+}
+
+priv fn arrow(c: mac.Canvas, m: Mark) needs { mac.Mac } {
+    let size = 10.0 + m.width * 3.2
+    let len = m.a.dist(m.b)
+    if len < 1.0 { return }
+    let hs = std.f64.min(size, len * 0.7)
+    match m.style {
+        // A shaft that widens toward the head.
+        0 => {
+            let e = toward(m.a, m.b, hs * 0.7)
+            let t = std.f64.atan2(m.b.y - m.a.y, m.b.x - m.a.x) + 1.5707963267948966
+            let w0 = m.width * 0.2
+            let w1 = m.width * 0.62
+            mac.Mac.begin(c.ctx)
+            mac.Mac.move_to(c.ctx, m.a.x + std.f64.cos(t) * w0, m.a.y + std.f64.sin(t) * w0)
+            mac.Mac.line_to(c.ctx, e.x + std.f64.cos(t) * w1, e.y + std.f64.sin(t) * w1)
+            mac.Mac.line_to(c.ctx, e.x - std.f64.cos(t) * w1, e.y - std.f64.sin(t) * w1)
+            mac.Mac.line_to(c.ctx, m.a.x - std.f64.cos(t) * w0, m.a.y - std.f64.sin(t) * w0)
+            mac.Mac.close(c.ctx)
+            mac.Mac.fill(c.ctx)
+            head(c, m.a, m.b, hs)
+        }
+        2 => {
+            let near = bend(m, 0.94)
+            let e = toward(m.c, m.b, hs * 0.7)
+            mac.Mac.begin(c.ctx)
+            mac.Mac.move_to(c.ctx, m.a.x, m.a.y)
+            mac.Mac.quad_to(c.ctx, m.c.x, m.c.y, e.x, e.y)
+            mac.Mac.stroke(c.ctx)
+            head(c, near, m.b, hs)
+        }
+        3 => {
+            segment(c, toward(m.b, m.a, hs * 0.7), toward(m.a, m.b, hs * 0.7))
+            head(c, m.a, m.b, hs)
+            head(c, m.b, m.a, hs)
+        }
+        _ => {
+            mac.Mac.line_width(c.ctx, m.width * 0.55)
+            segment(c, m.a, m.b)
+            let t = std.f64.atan2(m.b.y - m.a.y, m.b.x - m.a.x)
+            mac.Mac.begin(c.ctx)
+            mac.Mac.move_to(c.ctx, m.b.x - std.f64.cos(t - 0.55) * hs, m.b.y - std.f64.sin(t - 0.55) * hs)
+            mac.Mac.line_to(c.ctx, m.b.x, m.b.y)
+            mac.Mac.line_to(c.ctx, m.b.x - std.f64.cos(t + 0.55) * hs, m.b.y - std.f64.sin(t + 0.55) * hs)
+            mac.Mac.stroke(c.ctx)
+        }
+    }
+}
+
+pub fn text_face(style: u64) -> mac.Face { match style { 3 => .Rounded, 4 => .Mono, 5 => .Serif, 6 => .Marker, _ => .Bold } }
+
+/// The size of a text mark, so it can be selected and dragged by its box.
+pub fn text_extent(m: Mark) -> Pt needs { mac.Mac } {
+    let size = font_size(m)
+    let w: f64 = size * 0.4
+    let n: f64 = 0.0
+    for line in m.text.split("\n") {
+        w = std.f64.max(w, mac.measure(line, text_face(m.style), size).w)
+        n += 1.0
+    }
+    let pad = if m.style == 2 { size * 0.35 } else { 0.0 }
+    Pt { x: w + pad * 2.0, y: std.f64.max(1.0, n) * size * 1.25 + pad }
+}
+
+priv fn words(c: mac.Canvas, m: Mark) needs { mac.Mac } {
+    let size = font_size(m)
+    let face = text_face(m.style)
+    let y = m.a.y
+    let x = m.a.x
+    let ink = m.color
+    if m.style == 2 {
+        let e = text_extent(m)
+        c.fill_round(x, y, e.x, e.y, size * 0.28, m.color)
+        ink = if m.color.luma() > 0.62 { mac.rgb(0x111111) } else { mac.rgb(0xffffff) }
+        x += size * 0.35
+        y += size * 0.175
+    }
+    for line in m.text.split("\n") {
+        if m.style == 1 {
+            // Contrasting outline under the letters.
+            mac.Mac.save(c.ctx)
+            mac.Mac.line_width(c.ctx, size * 0.2)
+            c.ink(if m.color.luma() > 0.5 { mac.rgb(0x111111) } else { mac.rgb(0xffffff) })
+            mac.Mac.text_mode(c.ctx, 1)
+            c.outline(line, x, y, face, size)
+            mac.Mac.restore(c.ctx)
+            mac.Mac.text_mode(c.ctx, 0)
+        }
+        c.text(line, x, y, face, size, ink)
+        y += size * 1.25
+    }
+}
+
+priv fn mark(c: mac.Canvas, m: Mark, pics: [mac.Pic], k: f64) needs { mac.Mac } {
+    let r = bounds(m)
+    mac.Mac.save(c.ctx)
+    c.ink(m.color)
+    mac.Mac.line_width(c.ctx, m.width)
+    let soft = m.tool == .Arrow || m.tool == .Line || m.tool == .Box || m.tool == .Ellipse || m.tool == .Pencil || m.tool == .Counter
+    if soft { c.shadow(m.width * 0.8 * k, m.width * 0.15 * k, mac.Rgba { a: 0.3 }) }
+    match m.tool {
+        .Arrow => {
+            mac.Mac.begin_layer(c.ctx, .None)
+            arrow(c, m)
+            mac.Mac.end_layer(c.ctx)
+        }
+        .Line => segment(c, m.a, m.b)
+        .Box => { mac.Mac.begin(c.ctx); c.round_path(r.x, r.y, r.w, r.h, m.width * 1.2); mac.Mac.stroke(c.ctx) }
+        .Filled => c.fill_round(r.x, r.y, r.w, r.h, 4.0, m.color)
+        .Ellipse => { mac.Mac.begin(c.ctx); mac.Mac.add_ellipse(c.ctx, objc.CgRect.new(r.x, r.y, r.w, r.h)); mac.Mac.stroke(c.ctx) }
+        .Counter => {
+            mac.Mac.begin(c.ctx)
+            mac.Mac.add_ellipse(c.ctx, objc.CgRect.new(r.x, r.y, r.w, r.h))
+            mac.Mac.fill(c.ctx)
+            c.shadow(0.0, 0.0, mac.Rgba {})
+            let s = "${m.num}"
+            let size = r.w * (if m.num > 99 { 0.42 } else { 0.55 })
+            let e = mac.measure(s, .Bold, size)
+            c.text(s, m.a.x - e.w / 2.0, m.a.y - (e.ascent + e.descent) / 2.0, .Bold, size, if m.color.luma() > 0.62 { mac.rgb(0x111111) } else { mac.rgb(0xffffff) })
+        }
+        .Pencil => if m.pts.len() > 1 {
+            mac.Mac.begin(c.ctx)
+            mac.Mac.move_to(c.ctx, m.pts[0].x, m.pts[0].y)
+            for i in 1..m.pts.len() - 1 {
+                let q = m.pts[i].mid(m.pts[i + 1])
+                mac.Mac.quad_to(c.ctx, m.pts[i].x, m.pts[i].y, q.x, q.y)
+            }
+            let e = m.pts[m.pts.len() - 1]
+            mac.Mac.line_to(c.ctx, e.x, e.y)
+            mac.Mac.stroke(c.ctx)
+        }
+        .Marker => {
+            mac.Mac.blend(c.ctx, 1)
+            mac.Mac.line_cap(c.ctx, 0)
+            c.ink(m.color.fade(0.55))
+            segment(c, m.a, m.b)
+        }
+        .Text => words(c, m)
+        .Picture => if m.pic < pics.len() { c.image(pics[m.pic], r.x, r.y, r.w, r.h) }
+        _ => ()
+    }
+    mac.Mac.restore(c.ctx)
+}
+
+/// Renders the finished picture at full size.
+pub fn render(d: Doc, pics: [mac.Pic], art: Option<mac.Pic>) -> Option<mac.Pic> needs { mac.Mac } {
+    let l = out_size(d, pics)
+    let .Some(c) = mac.Canvas.new(l.w, l.h) else { return .None }
+    let patches = Patches {}
+    paint(c, d, pics, art, 1.0, mut patches)
+    patches.clear()
+    let p = c.pic()
+    c.free()
+    p
+}

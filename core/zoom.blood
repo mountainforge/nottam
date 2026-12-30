@@ -1,0 +1,159 @@
+/// Camera work for the video studio: zooms that follow clicks, and a steadier cursor.
+namespace core
+
+/// Where the pointer was at `t` seconds, as fractions of the recorded area.
+@derive(Copy, Eq, std.Json) pub struct Spot { pub t: f64 = 0.0, pub x: f64 = 0.0, pub y: f64 = 0.0, pub down: bool = false }
+
+/// A stretch of closer view. It follows the pointer, or stays on `x`, `y` when `follow` is off.
+@derive(Copy, Eq, std.Json, Show) pub struct Zoom { pub from: f64 = 0.0, pub to: f64 = 0.0, pub x: f64 = 0.5, pub y: f64 = 0.5, pub scale: f64 = 2.0, pub follow: bool = true }
+
+pub const EASE: f64 = 0.6
+
+/// One zoom for each burst of clicks. Clicks under 2.5 seconds apart share a zoom.
+pub fn plan_zooms(spots: Vec<Spot>, dur: f64, scale: f64) -> Vec<Zoom> {
+    let out: Vec<Zoom> = []
+    let was = false
+    for s in spots {
+        let click = s.down && !was
+        was = s.down
+        if !click { continue }
+        let n = out.len()
+        if n > 0 && s.t - out[n - 1].to < 1.2 {
+            out[n - 1].to = std.f64.min(dur, s.t + 1.6)
+        } else {
+            out.push(Zoom { from: std.f64.max(0.0, s.t - 0.5), to: std.f64.min(dur, s.t + 1.6), x: s.x, y: s.y, scale })
+        }
+    }
+    out
+}
+
+@derive(Copy, Show) pub struct Camera { pub x: f64 = 0.5, pub y: f64 = 0.5, pub scale: f64 = 1.0 }
+
+/// The view at `t`: which point is centred and how far in. It never shows past the edges.
+pub fn camera(zooms: Vec<Zoom>, spots: Vec<Spot>, t: f64) -> Camera {
+    let v = aim(zooms, spots, t, zooms.len(), false)
+    let half = 0.5 / v.scale
+    Camera { x: std.f64.clamp(v.x, half, 1.0 - half), y: std.f64.clamp(v.y, half, 1.0 - half), scale: v.scale }
+}
+
+/// The view given by the first `n` zooms, which are in time order. `held` keeps the last of them
+/// counting after it has ended, for a zoom that took over from it.
+priv fn aim(zooms: Vec<Zoom>, spots: Vec<Spot>, t: f64, n: u64, held: bool) -> Camera {
+    let i = n
+    while i > 0 {
+        i -= 1
+        let z = zooms[i]
+        if t < z.from || (t > z.to + EASE && !(held && i + 1 == n)) { continue }
+        let c = if z.follow && spots.len() > 0 { cursor(spots, t, 0.5) } else { Spot { x: z.x, y: z.y } }
+        let k = ease(t - z.from)
+        // Starting before the last zoom has eased out, it takes over from wherever the view is.
+        let was = Camera { x: c.x, y: c.y, scale: 1.0 }
+        if k < 1.0 && i > 0 { if zooms[i - 1].to + EASE > z.from { was = aim(zooms, spots, t, i, true) } }
+        let v = Camera { x: was.x + (c.x - was.x) * k, y: was.y + (c.y - was.y) * k, scale: was.scale + (z.scale - was.scale) * k }
+        if t > z.to { v.scale = 1.0 + (v.scale - 1.0) * (1.0 - ease(t - z.to)) }
+        return v
+    }
+    Camera {}
+}
+
+priv fn ease(s: f64) -> f64 { std.f64.smoothstep(0.0, 1.0, std.f64.clamp(s / EASE, 0.0, 1.0)) }
+
+/// The shortest zoom, in seconds.
+pub const SHORTEST: f64 = 0.3
+
+/// The free stretch around `t`, or nothing when a zoom is there or it is too short for one.
+pub fn zoom_gap(zooms: Vec<Zoom>, t: f64, dur: f64) -> Option<(f64, f64)> {
+    let lo: f64 = 0.0
+    let hi = dur
+    for z in zooms {
+        if t >= z.from && t <= z.to { return .None }
+        if z.to < t { lo = std.f64.max(lo, z.to) } else { hi = std.f64.min(hi, z.from) }
+    }
+    if hi - lo < SHORTEST { .None } else { .Some((lo, hi)) }
+}
+
+/// Adds a zoom of about two seconds at `t` and returns its place in the list.
+pub fn add_zoom(mut zooms: Vec<Zoom>, t: f64, dur: f64, x: f64, y: f64, scale: f64) -> Option<u64> {
+    let .Some((lo, hi)) = zoom_gap(zooms, t, dur) else { return .None }
+    let to = std.f64.min(hi, t + 2.0)
+    let from = std.f64.max(lo, std.f64.min(t, to - 0.8))
+    let i: u64 = 0
+    while i < zooms.len() && zooms[i].from < from { i += 1 }
+    zooms.insert(i, Zoom { from, to, x, y, scale }) catch { _ => return .None }
+    .Some(i)
+}
+
+/// Which part of a zoom is being dragged.
+@derive(Copy, Eq, Show) pub enum Part { From, To, All }
+
+/// Zoom `i` with `part` moved `by` seconds from where it `was`, stopping at its neighbours.
+pub fn slide_zoom(zooms: Vec<Zoom>, i: u64, part: Part, was: Zoom, by: f64, dur: f64) -> Zoom {
+    let lo = if i > 0 { zooms[i - 1].to } else { 0.0 }
+    let hi = if i + 1 < zooms.len() { zooms[i + 1].from } else { dur }
+    let z = zooms[i]
+    match part {
+        .From => z.from = std.f64.clamp(was.from + by, lo, was.to - SHORTEST)
+        .To => z.to = std.f64.clamp(was.to + by, was.from + SHORTEST, hi)
+        .All => {
+            let len = was.to - was.from
+            z.from = std.f64.clamp(was.from + by, lo, std.f64.max(lo, hi - len))
+            z.to = z.from + len
+        }
+    }
+    z
+}
+
+/// When the pointer was pressed.
+pub fn clicks(spots: Vec<Spot>) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let was = false
+    for s in spots { if s.down && !was { out.push(s.t) }; was = s.down }
+    out
+}
+
+/// The pointer at `t`, averaged over `window` seconds around it. A window of 0 is the raw path.
+pub fn cursor(spots: Vec<Spot>, t: f64, window: f64) -> Spot {
+    let raw = sample(spots, t)
+    if window <= 0.01 { return raw }
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    let sum: f64 = 0.0
+    for i in 0..13u64 {
+        let k = i.to_f64() / 6.0 - 1.0
+        let weight = 1.0 - k * k * 0.9
+        let s = sample(spots, t + k * window / 2.0)
+        x += s.x * weight
+        y += s.y * weight
+        sum += weight
+    }
+    Spot { t, x: x / sum, y: y / sum, down: raw.down }
+}
+
+priv fn sample(spots: Vec<Spot>, t: f64) -> Spot {
+    let n = spots.len()
+    if n == 0 { return Spot { t, x: 0.5, y: 0.5 } }
+    if t <= spots[0].t { return spots[0] }
+    if t >= spots[n - 1].t { return spots[n - 1] }
+    let lo: u64 = 0
+    let hi = n - 1
+    while hi - lo > 1 {
+        let m = (lo + hi) / 2
+        if spots[m].t <= t { lo = m } else { hi = m }
+    }
+    let a = spots[lo]
+    let b = spots[hi]
+    let k = (t - a.t) / std.f64.max(0.0001, b.t - a.t)
+    Spot { t, x: a.x + (b.x - a.x) * k, y: a.y + (b.y - a.y) * k, down: a.down }
+}
+
+/// Seconds since the last press at or before `t`, for drawing click ripples.
+pub fn since_click(spots: Vec<Spot>, t: f64) -> f64 {
+    let at: f64 = -100.0
+    let was = false
+    for s in spots {
+        if s.t > t { break }
+        if s.down && !was { at = s.t }
+        was = s.down
+    }
+    t - at
+}

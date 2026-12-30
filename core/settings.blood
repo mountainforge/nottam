@@ -1,0 +1,216 @@
+/// Preferences and capture history, stored as JSON in Application Support.
+namespace core
+
+/// A global shortcut: a macOS virtual key code and its modifiers. Code 255 is off.
+@derive(Copy, Eq, std.Json)
+pub struct Keys { pub code: u32 = 255, pub cmd: bool = false, pub shift: bool = false, pub opt: bool = false, pub ctrl: bool = false }
+
+@derive(Copy, Eq, std.Json, Show)
+pub enum Action { Area, Window, Full, Previous, AllInOne, Scroll, Text, Timer, Record, OpenFile, Paste, History, Icons, Settings, Studio, Cards, Stop }
+
+@derive(Copy, Eq, std.Json)
+pub enum Corner { BottomLeft, BottomRight, TopLeft, TopRight }
+
+@derive(Eq, std.Json)
+pub struct Settings {
+    /// Shortcuts in the order of `BOUND`.
+    pub keys: Vec<Keys> = []
+    pub folder: str = ""
+    pub format: mac.Format = .Png
+    pub quality: f64 = 0.9
+    /// Scales Retina captures down to one pixel per point.
+    pub half: bool = false
+    pub name: str = "Nottam"
+    pub show_card: bool = true
+    pub auto_copy: bool = false
+    pub auto_save: bool = false
+    pub auto_edit: bool = false
+    pub auto_pin: bool = false
+    pub sound: bool = true
+    pub freeze: bool = true
+    pub crosshair: bool = true
+    pub magnifier: bool = true
+    pub cursor: bool = false
+    pub hide_icons: bool = false
+    pub timer: u64 = 5
+    pub corner: Corner = .BottomLeft
+    pub card_size: f64 = 200.0
+    /// Seconds before a card closes itself; 0 keeps it.
+    pub card_close: u64 = 0
+    pub window_shadow: bool = true
+    /// 0 transparent, 1 wallpaper, 2 the background tool's current look.
+    pub window_back: u64 = 0
+    /// Captures older than this many days are deleted; 0 keeps them.
+    pub max_age: u64 = 10
+    pub login: bool = false
+    pub light: bool = false
+    pub one_line: bool = false
+    pub codes: bool = true
+    pub area: mac.Box4 = mac.Box4 {}
+    pub back: Backdrop = Backdrop {}
+    pub looks: Vec<Backdrop> = []
+    pub colors: Vec<mac.Rgba> = []
+    pub width: f64 = 6.0
+    pub color: mac.Rgba = mac.Rgba { r: 1.0, g: 0.23, b: 0.19 }
+    pub smart_marker: bool = true
+    // Recording
+    pub fps: u64 = 30
+    pub rec_scale: f64 = 2.0
+    pub gif: bool = false
+    pub gif_fps: u64 = 15
+    pub gif_width: f64 = 800.0
+    pub mic: bool = false
+    pub audio: bool = false
+    pub rec_cursor: bool = true
+    pub clicks: bool = true
+    pub click_color: mac.Rgba = mac.Rgba { r: 1.0, g: 0.8, b: 0.0 }
+    pub click_size: f64 = 44.0
+    pub click_fill: bool = false
+    pub show_keys: bool = false
+    pub keys_all: bool = false
+    pub keys_size: f64 = 28.0
+    pub keys_top: bool = false
+    pub camera: bool = false
+    pub cam_size: f64 = 180.0
+    pub cam_round: bool = true
+    pub cam_corner: Corner = .BottomRight
+    pub studio: bool = false
+    pub show_time: bool = true
+    pub countdown: bool = true
+}
+
+pub const BOUND: [Action; 11] = [.AllInOne, .Area, .Window, .Full, .Previous, .Scroll, .Text, .Timer, .Record, .History, .OpenFile]
+pub const BOUND_NAMES: [str; 11] = ["All-In-One", "Capture Area", "Capture Window", "Capture Fullscreen", "Capture Previous Area", "Scrolling Capture", "Capture Text", "Self-Timer", "Record Screen", "Capture History", "Annotate a File"]
+
+/// Starting shortcuts. They use Control-Shift so they leave macOS's own screenshot keys alone.
+pub fn default_keys() -> Vec<Keys> {
+    let codes: [u32; 11] = [18, 21, 23, 20, 22, 26, 28, 25, 19, 4, 255]
+    let out: Vec<Keys> = []
+    for c in codes { out.push(Keys { code: c, shift: true, ctrl: true }) }
+    out
+}
+
+const KEY_CODES: [u32; 51] = [0, 11, 8, 2, 14, 3, 5, 4, 34, 38, 40, 37, 46, 45, 31, 35, 12, 15, 1, 17, 32, 9, 13, 7, 16, 6, 29, 18, 19, 20, 21, 23, 22, 26, 28, 25, 49, 36, 48, 53, 51, 123, 124, 126, 125, 27, 24, 43, 47, 44, 50]
+const KEY_NAMES: [str; 51] = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "Space", "↩", "⇥", "⎋", "⌫", "←", "→", "↑", "↓", "-", "=", ",", ".", "/", "`"]
+
+pub fn key_name(code: u32) -> str {
+    for i in 0..KEY_CODES.len() { if KEY_CODES[i] == code { return KEY_NAMES[i].clone() } }
+    ""
+}
+
+/// The key code for a typed character, as on a US keyboard.
+pub fn key_code(ch: str) -> u32 {
+    let up = ch.upper()
+    for i in 0..KEY_NAMES.len() { if KEY_NAMES[i] == up { return KEY_CODES[i] } }
+    255
+}
+
+pub fn Keys.show(k: Keys) -> str {
+    if k.code == 255 { return "" }
+    "${if k.ctrl { "⌃" } else { "" }}${if k.opt { "⌥" } else { "" }}${if k.shift { "⇧" } else { "" }}${if k.cmd { "⌘" } else { "" }}${key_name(k.code)}"
+}
+
+@derive(Copy, Eq, std.Json) pub enum Kind { Image, Video, Gif }
+
+@derive(Eq, std.Json)
+pub struct Item {
+    pub id: u64 = 0
+    pub kind: Kind = .Image
+    pub path: str = ""
+    pub name: str = ""
+    pub w: f64 = 0.0
+    pub h: f64 = 0.0
+    /// Seconds since 1970.
+    pub at: i64 = 0
+    /// Cursor track of a studio recording.
+    pub track: str = ""
+}
+
+@derive(Eq, std.Json) pub struct History { pub items: Vec<Item> = [] }
+
+pub fn History.find(h: History, id: u64) -> Option<u64> {
+    for i in 0..h.items.len() { if h.items[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// The captures more than `days` old, leaving out the `busy` ones. With 0 days nothing is too old.
+pub fn History.expired(h: History, now: i64, days: u64, busy: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if days == 0 { return out }
+    for i in h.items {
+        // Without a date there is no telling.
+        if i.at > 0 && now - i.at > days.to_i64() * 86400 && !busy.contains(i.id) { out.push(i.id) }
+    }
+    out
+}
+
+/// What a `nottam://` link asks for.
+@derive(Eq, Show)
+pub struct Link { pub action: Option<Action> = .None, pub path: str = "", pub area: mac.Box4 = mac.Box4 {} }
+
+/// Reads links such as `nottam://capture-area?x=0&y=0&width=400&height=300`.
+pub fn parse_link(s: str) -> Link {
+    let out = Link {}
+    if !s.starts_with("nottam://") { return out }
+    let rest = s[9..s.len()]
+    let cut = rest.find("?") catch { _ => rest.len() }
+    let name = rest[0..cut]
+    if name.ends_with("/") { name = name[0..name.len() - 1] }
+    out.action = match name {
+        "all-in-one" => .Some(.AllInOne)
+        "capture-area" => .Some(.Area)
+        "capture-window" => .Some(.Window)
+        "capture-fullscreen" => .Some(.Full)
+        "capture-previous-area" => .Some(.Previous)
+        "scrolling-capture" => .Some(.Scroll)
+        "capture-text" => .Some(.Text)
+        "self-timer" => .Some(.Timer)
+        "record-screen" => .Some(.Record)
+        "stop-recording" => .Some(.Stop)
+        "open-annotate" => .Some(.OpenFile)
+        "open-from-clipboard" => .Some(.Paste)
+        "open-studio" => .Some(.Studio)
+        "open-history" => .Some(.History)
+        "toggle-desktop-icons" => .Some(.Icons)
+        "open-settings" => .Some(.Settings)
+        "restore-recently-closed" => .Some(.Cards)
+        _ => .None
+    }
+    if cut >= rest.len() { return out }
+    let query = rest[cut + 1..rest.len()].clone()
+    for part in query.split("&") {
+        let eq = part.find("=") catch { _ => continue }
+        let v = unescape(part[eq + 1..part.len()])
+        let n = std.num.parse_f64(v) catch { _ => 0.0 }
+        match part[0..eq] {
+            "x" => out.area.x = n
+            "y" => out.area.y = n
+            "width" => out.area.w = n
+            "height" => out.area.h = n
+            "filepath" => out.path = move v
+            _ => ()
+        }
+    }
+    out
+}
+
+priv fn unescape(s: str) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 37 && i + 2 < s.len() {
+            let hi = nibble(s.byte(i + 1))
+            let lo = nibble(s.byte(i + 2))
+            if hi < 16 && lo < 16 { out.push((hi * 16 + lo).to_u8()); i += 3; continue }
+        }
+        out.push(b)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn nibble(b: u8) -> u64 {
+    let v = b.to_u64()
+    if v >= 48 && v <= 57 { v - 48 } else if v >= 65 && v <= 70 { v - 55 } else if v >= 97 && v <= 102 { v - 87 } else { 99 }
+}

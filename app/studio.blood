@@ -1,0 +1,356 @@
+/// The video studio: a backdrop, zooms that follow clicks, and a redrawn pointer.
+namespace app
+
+pub fn App.open_studio(mut a: App, it: core.Item) needs { mac.Mac, std.sys.Fs } {
+    if it.kind != .Video { a.say("GIFs cannot be edited in the studio"); return }
+    a.close_studio()
+    let .Some(m) = mac.open_movie(it.path) else { a.say("The video could not be read"); return }
+    let spots: Vec<core.Spot> = []
+    if it.track.len() > 0 {
+        let s = std.sys.Fs.read_text(it.track) catch { _ => "[]" }
+        spots = std.json.decode<Vec<core.Spot>>(s) catch { _ => [] }
+    }
+    let look = Look { to: m.dur }
+    look.zooms = core.plan_zooms(spots, m.dur, look.scale)
+    a.studio = .Some(Studio { item: it.clone(), movie: m, player: mac.open_player(it.path), spots: move spots, look: move look })
+    a.fresh.push(.Studio)
+}
+
+pub fn App.close_studio(mut a: App) needs { mac.Mac } {
+    if a.studio is .Some(s) { s.movie.free(); s.player.free(); a.gone.push(.Studio) }
+    a.studio = .None
+}
+
+pub fn App.choose_video(mut a: App) needs { mac.Mac, std.sys.Fs, ui.desktop.Host } {
+    let got = ui.desktop.open_files(ui.desktop.OpenFileOptions { allowed_extensions: ["mp4", "mov", "m4v"] }) catch { _ => .None }
+    if got is .Some(l) { if l.len() > 0 { a.open_studio(core.Item { id: a.next, kind: .Video, path: l[0].clone(), name: "Video" }) } }
+}
+
+/// The picture behind the video, when the backdrop uses one.
+priv fn studio_art(a: App) -> Option<mac.Pic> needs { mac.Mac } {
+    if a.studio is .Some(s) { if s.look.back.fill == .Picture && s.look.back.picture.len() > 0 { return mac.read_pic(s.look.back.picture) } }
+    .None
+}
+
+/// Draws one finished frame. `out_w` is the width being written, in pixels.
+pub fn compose(c: mac.Canvas, p: mac.Pic, look: Look, spots: [core.Spot], t: f64, out_w: f64, art: Option<mac.Pic>) needs { mac.Mac } {
+    let l = core.layout(look.back, p.w, p.h)
+    let k = out_w / l.w
+    let track = spots.to_vec()
+    mac.Mac.save(c.ctx)
+    mac.Mac.scale(c.ctx, k, k)
+    c.fill_rect(0.0, 0.0, l.w, l.h, mac.Rgba {})
+    core.frame_in(c, look.back, l, p.w, p.h, k, art) { =>
+        let now = view_at(look, track, t)
+        let was = view_at(look, track, t - 1.0 / 60.0)
+        let speed = std.f64.abs(now.scale - was.scale) * 400.0 + std.f64.hypot(now.x - was.x, now.y - was.y) * p.w * now.scale
+        // Blend a few in-between views while the camera moves quickly.
+        let steps: u64 = if look.motion && speed > 6.0 { 4 } else { 1 }
+        for i in 0..steps {
+            let v = view_at(look, track, t - i.to_f64() / steps.to_f64() / 60.0)
+            mac.Mac.save(c.ctx)
+            mac.Mac.alpha(c.ctx, 1.0 / (i + 1).to_f64())
+            c.image(p, l.x + p.w * (0.5 - v.x * v.scale), l.y + p.h * (0.5 - v.y * v.scale), p.w * v.scale, p.h * v.scale)
+            mac.Mac.restore(c.ctx)
+        }
+        if track.len() > 0 {
+            let s = core.cursor(track, t, look.smooth)
+            let x = l.x + p.w * (0.5 + (s.x - now.x) * now.scale)
+            let y = l.y + p.h * (0.5 + (s.y - now.y) * now.scale)
+            let unit = std.f64.max(p.w, p.h) / 1500.0 * now.scale
+            if look.ripple {
+                let q = core.since_click(track, t)
+                if q >= 0.0 && q < 0.5 {
+                    let r = (12.0 + q * 70.0) * unit
+                    c.ink(mac.Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.7 * (1.0 - q * 2.0) })
+                    mac.Mac.line_width(c.ctx, 3.0 * unit)
+                    mac.Mac.begin(c.ctx)
+                    mac.Mac.add_ellipse(c.ctx, objc.CgRect.new(x - r, y - r, r * 2.0, r * 2.0))
+                    mac.Mac.stroke(c.ctx)
+                }
+            }
+            pointer(c, look, x, y, unit * look.cursor * (if s.down { 0.86 } else { 1.0 }), k)
+        }
+    }
+    mac.Mac.restore(c.ctx)
+}
+
+priv fn view_at(look: Look, spots: Vec<core.Spot>, t: f64) -> core.Camera {
+    if !look.auto_zoom { return core.Camera {} }
+    core.camera(look.zooms, spots, t)
+}
+
+const ARROW: [(f64, f64); 7] = [(0.0, 0.0), (0.0, 17.0), (3.9, 13.2), (6.6, 19.3), (9.4, 18.1), (6.8, 12.2), (12.2, 12.2)]
+
+priv fn pointer(c: mac.Canvas, look: Look, x: f64, y: f64, u: f64, k: f64) needs { mac.Mac } {
+    if look.pointer == 2 { return }
+    c.shadow(5.0 * u * k, 2.0 * u * k, mac.Rgba { a: 0.45 })
+    mac.Mac.begin(c.ctx)
+    if look.pointer == 1 {
+        mac.Mac.add_ellipse(c.ctx, objc.CgRect.new(x - 9.0 * u, y - 9.0 * u, 18.0 * u, 18.0 * u))
+        c.ink(mac.Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.85 })
+        mac.Mac.fill(c.ctx)
+    } else {
+        // White edge first, then the black arrow over it.
+        for pass in 0..2u64 {
+            mac.Mac.begin(c.ctx)
+            for i in 0..ARROW.len() {
+                let (px, py) = ARROW[i]
+                if i == 0 { mac.Mac.move_to(c.ctx, x + px * u, y + py * u) } else { mac.Mac.line_to(c.ctx, x + px * u, y + py * u) }
+            }
+            mac.Mac.close(c.ctx)
+            if pass == 0 {
+                c.ink(mac.rgb(0xffffff))
+                mac.Mac.line_width(c.ctx, 2.6 * u)
+                mac.Mac.stroke(c.ctx)
+                c.shadow(0.0, 0.0, mac.Rgba {})
+            } else { c.ink(mac.rgb(0x000000)); mac.Mac.fill(c.ctx) }
+        }
+    }
+    c.shadow(0.0, 0.0, mac.Rgba {})
+}
+
+/// The preview's size in points inside the studio window.
+pub fn studio_fit(s: Studio) -> (f64, f64) {
+    let l = core.layout(s.look.back, s.movie.w, s.movie.h)
+    let k = std.f64.min((s.w - 300.0 - 40.0) / l.w, (s.h - 212.0) / l.h)
+    (std.f64.max(40.0, l.w * k), std.f64.max(40.0, l.h * k))
+}
+
+pub fn App.draw_studio(mut a: App) needs { mac.Mac } {
+    match a.studio { .Some(s) => if !s.stale && !s.playing { return }, .None => return }
+    let art = studio_art(a)
+    let up: Option<mac.Pic> = .None
+    match move std.mem.take(mut a.studio) {
+        .None => ()
+        .Some(s) => {
+        if s.playing {
+            s.t = s.player.now()
+            if s.t >= std.f64.min(s.look.to, s.movie.dur) - 0.02 { s.playing = false; s.player.pause() }
+            s.stale = true
+        }
+        s.stale = false
+        let (w, h) = studio_fit(s)
+        // Half resolution while playing keeps the preview moving.
+        let k = if s.playing { 1.2 } else { 2.0 }
+        if s.movie.frame(s.t, if s.playing { 0.06 } else { 0.0 }, 1800.0) is .Some(p) {
+            if mac.Canvas.new(w * k, h * k) is .Some(c) {
+                // Sizes in the look are in movie pixels, so scale the frame back up to them.
+                let full = mac.Pic { img: p.img, w: s.movie.w, h: s.movie.h }
+                compose(c, full, s.look, s.spots, s.t, c.w.to_f64(), art)
+                up = c.pic()
+                c.free()
+            }
+            p.free()
+        }
+        a.studio = .Some(move s)
+        }
+    }
+    if up is .Some(p) { a.upload(.Studio, 0, p, false); p.free() }
+    if art is .Some(p) { p.free() }
+}
+
+/// Points per second on the timeline.
+pub fn Studio.per_second(s: Studio) -> f64 { (s.w - 268.0 - 40.0) / std.f64.max(0.1, s.movie.dur) }
+
+/// The time a zoom is judged by when aiming it: just after it has moved in.
+pub fn settled(z: core.Zoom) -> f64 { std.f64.min(z.from + core.EASE, z.to) }
+
+/// Keeps the still frame used for aiming in step with the chosen zoom.
+pub fn App.draw_still(mut a: App) needs { mac.Mac } {
+    let up: Option<mac.Pic> = .None
+    match move std.mem.take(mut a.studio) {
+        .None => ()
+        .Some(s) => {
+            if s.pick is .Some(i) {
+                if i < s.look.zooms.len() && s.grab is .None {
+                    let t = settled(s.look.zooms[i])
+                    if std.f64.abs(t - s.still) > 0.04 { s.still = t; up = s.movie.frame(t, 0.05, 520.0) }
+                }
+            }
+            a.studio = .Some(move s)
+        }
+    }
+    if up is .Some(p) { a.upload(.Studio, 1, p, false); p.free() }
+}
+
+/// Remembers the zooms for undo. Changes with the same `tag` in a row count as one.
+priv fn Studio.mark(mut s: Studio, tag: str) {
+    if tag.len() > 0 && s.undo_tag == tag { return }
+    s.undo_tag = tag.clone()
+    s.undo.push(s.look.zooms.clone())
+    if s.undo.len() > 100 { let _ = s.undo.remove(0) catch { _ => [] } }
+    s.redo.clear()
+}
+
+/// What `t` lands on: a zoom's start, its end, its middle, or nothing.
+pub fn Studio.zoom_at(s: Studio, t: f64) -> Option<(u64, core.Part)> {
+    let px = s.per_second()
+    for i in 0..s.look.zooms.len() {
+        let z = s.look.zooms[i]
+        let reach = std.f64.min(9.0, (z.to - z.from) * px / 3.0) / px
+        if t < z.from - 3.0 / px || t > z.to + 3.0 / px { continue }
+        if t < z.from + reach { return .Some((i, .From)) }
+        if t > z.to - reach { return .Some((i, .To)) }
+        return .Some((i, .All))
+    }
+    .None
+}
+
+/// Pulls `t` onto the playhead, a click or an end of the video when it is within 6 points.
+priv fn Studio.snap(s: Studio, t: f64) -> f64 {
+    let best = 6.0 / s.per_second()
+    let out = t
+    let spots = core.clicks(s.spots)
+    spots.push(s.t)
+    spots.push(0.0)
+    spots.push(s.movie.dur)
+    for c in spots { let d = std.f64.abs(c - t); if d < best { best = d; out = c } }
+    out
+}
+
+/// Selects a zoom and brings it into view, unless the playhead is already inside it.
+priv fn Studio.choose(mut s: Studio, i: u64) {
+    s.pick = .Some(i)
+    s.page = 0
+    let z = s.look.zooms[i]
+    if !s.playing && (s.t < z.from || s.t > z.to) { s.t = settled(z) }
+}
+
+/// Adds a zoom at `t`, aimed at the pointer.
+priv fn Studio.add(mut s: Studio, t: f64) -> bool {
+    let c = core.cursor(s.spots, t, 0.0)
+    if core.zoom_gap(s.look.zooms, t, s.movie.dur) is .None { return false }
+    s.mark("")
+    s.look.auto_zoom = true
+    let made = core.add_zoom(mut s.look.zooms, t, s.movie.dur, c.x, c.y, s.look.scale)
+    if made is .Some(i) { s.choose(i); return true }
+    false
+}
+
+priv fn Studio.drag_zoom(mut s: Studio, t: f64) {
+    let .Some(g) = s.grab else { return }
+    let by = t - g.at
+    if !g.live {
+        // A click with a little shake in it is still a click.
+        if std.f64.abs(by) * s.per_second() < 4.0 { return }
+        g.live = true
+        if !g.new { s.mark("") }
+        s.grab = .Some(g)
+    }
+    // Pressing on empty track and dragging draws the zoom out to the pointer.
+    if g.new { s.look.zooms[g.i] = core.slide_zoom(s.look.zooms, g.i, .To, g.was, s.snap(t) - g.was.to, s.movie.dur); return }
+    let move_by = match g.part {
+        .To => s.snap(g.was.to + by) - g.was.to
+        .From => s.snap(g.was.from + by) - g.was.from
+        .All => {
+            let front = s.snap(g.was.from + by) - g.was.from
+            if front != by { front } else { s.snap(g.was.to + by) - g.was.to }
+        }
+    }
+    s.look.zooms[g.i] = core.slide_zoom(s.look.zooms, g.i, g.part, g.was, move_by, s.movie.dur)
+}
+
+pub fn App.studio_do(mut a: App, move m: StudioDo) needs { mac.Mac, objc.BlockRuntime, std.sys.Fs, ui.desktop.Host } {
+    let export = false
+    let close = false
+    let full = false
+    match move std.mem.take(mut a.studio) {
+        .None => ()
+        .Some(s) => {
+        let was_stale = s.stale
+        s.stale = true
+        match move m {
+            .Page(n) => s.page = n
+            .Over(t) => {
+                s.stale = was_stale
+                s.over = if t < 0.0 { .None } else { .Some(t) }
+                let edge = false
+                if t >= 0.0 { if s.zoom_at(t) is .Some((_, p)) { edge = p != .All } }
+                let c = mac.cls("NSCursor")
+                mac.Mac.cursor_set(if edge { mac.Mac.stretch_cursor(c) } else { mac.Mac.arrow_cursor(c) })
+            }
+            .ZoomDown(t) => {
+                s.over = .None
+                if s.zoom_at(t) is .Some((i, part)) {
+                    s.choose(i)
+                    s.grab = .Some(ZoomGrab { i, part, was: s.look.zooms[i], at: t })
+                } else if s.add(t) {
+                    if s.pick is .Some(i) { s.grab = .Some(ZoomGrab { i, part: .To, was: s.look.zooms[i], at: t, new: true }) }
+                } else { s.pick = .None }
+            }
+            .ZoomMove(t) => s.drag_zoom(t)
+            .ZoomUp => s.grab = .None
+            .Level(x) => { if s.pick is .Some(i) { if i < s.look.zooms.len() { s.mark("level $i"); s.look.zooms[i].scale = x } } }
+            .Follow(on) => { if s.pick is .Some(i) { if i < s.look.zooms.len() {
+                s.mark("")
+                if !on { let c = core.cursor(s.spots, settled(s.look.zooms[i]), 0.5); s.look.zooms[i].x = c.x; s.look.zooms[i].y = c.y }
+                s.look.zooms[i].follow = on
+            } } }
+            .Aim(x, y) => { if s.pick is .Some(i) { if i < s.look.zooms.len() {
+                s.mark("aim $i")
+                s.look.zooms[i].x = x
+                s.look.zooms[i].y = y
+                s.look.zooms[i].follow = false
+                if !s.playing { s.t = settled(s.look.zooms[i]) }
+            } } }
+            .AutoZooms => { s.mark(""); s.look.zooms = core.plan_zooms(s.spots, s.movie.dur, s.look.scale); s.look.auto_zoom = true; s.pick = .None }
+            .Undo => {
+                if s.undo.len() > 0 {
+                    let z = s.undo.pop() catch { _ => [] }
+                    s.redo.push(std.mem.replace(mut s.look.zooms, move z))
+                    s.pick = .None
+                    s.undo_tag = ""
+                }
+            }
+            .Redo => {
+                if s.redo.len() > 0 {
+                    let z = s.redo.pop() catch { _ => [] }
+                    s.undo.push(std.mem.replace(mut s.look.zooms, move z))
+                    s.pick = .None
+                    s.undo_tag = ""
+                }
+            }
+            .Play => {
+                s.playing = !s.playing
+                if s.playing {
+                    if s.t >= std.f64.min(s.look.to, s.movie.dur) - 0.1 { s.t = s.look.from }
+                    s.player.play(s.t, false)
+                } else { s.player.pause() }
+            }
+            .Seek(t) => { s.playing = false; s.player.pause(); s.t = std.f64.clamp(t, 0.0, s.movie.dur) }
+            .Look(l) => {
+                let rescale = l.scale != s.look.scale
+                s.look = move l
+                if rescale { s.mark("all levels"); for i in 0..s.look.zooms.len() { s.look.zooms[i].scale = s.look.scale } }
+            }
+            .Back(b) => s.look.back = move b
+            .From(t) => { s.look.from = std.f64.clamp(t, 0.0, s.look.to - 0.2); s.t = s.look.from }
+            .To(t) => { s.look.to = std.f64.clamp(t, s.look.from + 0.2, s.movie.dur); s.t = s.look.to }
+            .PickZoom(i) => { if i < s.look.zooms.len() { s.choose(i) } else { s.pick = .None } }
+            .DropZoom => {
+                if s.pick is .Some(i) { if i < s.look.zooms.len() { s.mark(""); let _ = s.look.zooms.remove(i) catch { _ => core.Zoom {} } } }
+                s.pick = .None
+                s.grab = .None
+            }
+            .AddZoom => {
+                if !s.add(s.t) {
+                    if s.zoom_at(s.t) is .Some((i, _)) { s.choose(i) } else { full = true }
+                }
+            }
+            .Sized(w, h) => { s.w = w; s.h = h }
+            .Art => {
+                let got = ui.desktop.open_files(ui.desktop.OpenFileOptions { allowed_extensions: ["png", "jpg", "jpeg", "heic"] }) catch { _ => .None }
+                if got is .Some(l) { if l.len() > 0 { s.look.back.picture = l[0].clone(); s.look.back.fill = .Picture } }
+            }
+            .Tick => ()
+            .Export => export = true
+            .Close => close = true
+        }
+        a.studio = .Some(move s)
+        }
+    }
+    if full { a.say("There is no room for a zoom here") }
+    if export { a.export_studio() }
+    if close { a.close_studio() }
+}

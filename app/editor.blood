@@ -1,0 +1,584 @@
+/// The annotation editor's behaviour. Drawing it is in `view_editor.blood`.
+namespace app
+
+pub fn App.open_editor(mut a: App, it: core.Item) needs { mac.Mac } {
+    for e in a.editors { if e.item == it.id && it.id != 0 { mac.focus(title(.Editor(e.id))); return } }
+    let .Some(p) = mac.read_pic(it.path) else { a.say("The picture could not be read"); return }
+    a.start_editor(p, it.id, it.name)
+}
+
+/// Opens an editor on a picture that is not in the history yet.
+pub fn App.edit_pic(mut a: App, p: mac.Pic) needs { mac.Mac } { a.start_editor(p, 0, "${a.set.name} ${mac.stamp("yyyy-MM-dd 'at' HH.mm.ss")}") }
+
+priv fn App.start_editor(mut a: App, p: mac.Pic, item: u64, name: str) needs { mac.Mac } {
+    let id = a.fresh_id()
+    a.editors.push(Editor { id, item, name: name.clone(), doc: core.Doc {}, pics: [p], color: a.set.color, width: std.f64.max(a.set.width, std.f64.round(p.w / 400.0)) })
+    a.fresh.push(.Editor(id))
+    a.need_focus = true
+}
+
+/// Opens a picture or a `.nottam` project.
+pub fn App.open_path(mut a: App, path: str) needs { mac.Mac, std.sys.Fs } {
+    let ext = extension(path)
+    if ext == "mp4" || ext == "mov" || ext == "m4v" { a.open_studio(core.Item { id: a.next, kind: .Video, path: path.clone(), name: "Video" }); return }
+    let cut = path.rfind("/") catch { _ => 0 }
+    let name = path[cut + 1..path.len()].clone()
+    let dot = name.rfind(".") catch { _ => name.len() }
+    let stem = name[0..dot].clone()
+    if ext != "nottam" {
+        if mac.read_pic(path) is .Some(p) { a.start_editor(p, 0, stem) } else { a.say("That file is not a picture") }
+        return
+    }
+    let raw = std.sys.Fs.read_text(path) catch { _ => { a.say("The project could not be read"); return } }
+    let pr = std.json.decode<core.Project>(raw) catch { _ => { a.say("That is not a Nottam project"); return } }
+    let pics: Vec<mac.Pic> = []
+    for s in pr.pictures {
+        let bytes = std.enc.base64_decode_vec(std.bytes.of_str(s), .Standard) catch { _ => [] }
+        if mac.pic_from_bytes(bytes) is .Some(p) { pics.push(p) }
+    }
+    let fits = pics.len() == pr.pictures.len() && pr.doc.base < pics.len()
+    if !fits { for p in pics { p.free() }; a.say("The project is damaged"); return }
+    let first = pics[0]
+    a.start_editor(first, 0, stem)
+    let i = a.editors.len() - 1
+    a.editors[i].pics = move pics
+    a.editors[i].doc = pr.doc.clone()
+}
+
+pub fn App.choose_file(mut a: App) needs { mac.Mac, std.sys.Fs, ui.desktop.Host } {
+    let got = ui.desktop.open_files(ui.desktop.OpenFileOptions { allows_multiple: true, allowed_extensions: ["png", "jpg", "jpeg", "heic", "tiff", "gif", "webp", "nottam"] }) catch { _ => .None }
+    if got is .Some(l) { for p in l { a.open_path(p) } }
+}
+
+priv fn Editor.mark_undo(mut e: Editor) {
+    e.undo.push(e.doc.clone())
+    if e.undo.len() > 100 { let _ = e.undo.remove(0) catch { _ => core.Doc {} } }
+    e.redo.clear()
+}
+
+pub fn Editor.base(e: Editor) -> mac.Pic { e.pics[e.doc.base] }
+
+/// The document as the preview shows it: cropping looks at the whole picture without a backdrop.
+pub fn Editor.shown(e: Editor) -> core.Doc {
+    let d = e.doc.clone()
+    if e.tool == .Crop { d.crop = mac.Box4 {}; d.back.on = false }
+    d
+}
+
+/// Preview scale in points per picture pixel, and the preview's size in points.
+pub fn Editor.fit(e: Editor) -> (f64, f64, f64) {
+    let d = e.shown()
+    let l = core.out_size(d, e.pics)
+    let k = std.f64.min(1.0, std.f64.min((e.w - 268.0 - 56.0) / l.w, (e.h - 52.0 - 56.0 - 56.0) / l.h)) * e.zoom
+    let kk = std.f64.max(0.01, k)
+    (kk, l.w * kk, l.h * kk)
+}
+
+/// Where the picture's origin sits inside the preview, in picture pixels.
+pub fn Editor.origin(e: Editor) -> core.Pt {
+    let d = e.shown()
+    let b = e.base()
+    let v = d.view_box(b.w, b.h)
+    let l = core.layout(d.back, v.w, v.h)
+    core.pt(l.x - v.x, l.y - v.y)
+}
+
+priv fn Editor.to_pic(e: Editor, x: f64, y: f64) -> core.Pt {
+    let (k, _, _) = e.fit()
+    let o = e.origin()
+    core.pt(x / k - o.x, y / k - o.y)
+}
+
+pub fn Editor.selected(e: Editor) -> Option<u64> { match e.sel { .Some(id) => e.doc.index(id), .None => .None } }
+
+/// Keeps a text mark's box in step with its words.
+priv fn Editor.size_text_mark(mut e: Editor, i: u64) needs { mac.Mac } {
+    let x = core.text_extent(e.doc.marks[i])
+    e.doc.marks[i].b = e.doc.marks[i].a.add(x.x, x.y)
+}
+
+priv fn Editor.end_typing(mut e: Editor) {
+    if !e.typing { return }
+    e.typing = false
+    if e.selected() is .Some(i) { if e.doc.marks[i].text.len() == 0 { let _ = e.doc.marks.remove(i) catch { _ => core.Mark {} }; e.sel = .None } }
+}
+
+priv fn Editor.press(mut e: Editor, x: f64, y: f64, clicks: u64) needs { mac.Mac } {
+    let p = e.to_pic(x, y)
+    let (k, _, _) = e.fit()
+    let slop = 7.0 / k
+    e.end_typing()
+    if e.tool == .Crop {
+        if core.handle_at(e.crop, p.x, p.y, slop * 1.6) is .Some(h) { e.drag = .Crop(h) } else if core.holds(e.crop, p.x, p.y) { e.drag = .CropMove(p) } else {
+            e.crop = mac.Box4 { x: p.x, y: p.y, w: 1.0, h: 1.0 }
+            e.drag = .Crop(4)
+        }
+        return
+    }
+    // Handles of the selected mark come first, whatever the tool.
+    if e.selected() is .Some(i) {
+        let m = e.doc.marks[i].clone()
+        if m.tool == .Arrow || m.tool == .Line || m.tool == .Marker {
+            let grabbed: Option<u64> = .None
+            if m.a.dist(p) < slop * 1.5 { grabbed = .Some(0) }
+            if m.b.dist(p) < slop * 1.5 { grabbed = .Some(1) }
+            if m.tool == .Arrow && m.style == 2 && core.bend(m, 0.5).dist(p) < slop * 1.5 { grabbed = .Some(2) }
+            if grabbed is .Some(g) { e.mark_undo(); e.drag = .End(g); return }
+        } else if m.tool != .Pencil && m.tool != .Text && m.tool != .Counter {
+            if core.handle_at(core.bounds(m), p.x, p.y, slop * 1.3) is .Some(h) { e.mark_undo(); e.drag = .Handle(h); return }
+        }
+        if m.tool == .Text && clicks > 1 && core.hits(m, p, slop) { e.mark_undo(); e.typing = true; return }
+    }
+    let under = core.pick(e.doc, p, slop)
+    // Any tool can pick up what is already there, except where drawing over it is more likely meant.
+    let free = under is .Some(_) && !is_solid(e, under) && e.tool != .Pencil && e.tool != .Marker
+    let grabs = e.tool == .Select || (e.sel is .Some(_) && under == e.sel) || (e.tool == .Text && is_text(e, under)) || free
+    if grabs {
+        e.sel = under
+        if under is .Some(_) {
+            e.moved = false
+            e.drag = .Move(p)
+            e.adopt()
+        }
+        return
+    }
+    e.mark_undo()
+    let id = e.doc.next_id
+    e.doc.next_id += 1
+    let m = core.Mark { id, tool: e.tool, a: p, b: p, c: p, color: e.color, width: e.width, style: e.style }
+    match e.tool {
+        .Counter => m.num = e.doc.next_number()
+        .Pencil => m.pts = [p]
+        .Text => e.typing = true
+        _ => ()
+    }
+    e.doc.marks.push(move m)
+    e.sel = .Some(id)
+    let last = e.doc.marks.len() - 1
+    if e.tool == .Text { e.size_text_mark(last); e.drag = .None } else { e.drag = .New }
+}
+
+/// Marks that cover an area. A drag that starts on one draws on top of it; a click selects it.
+priv fn is_solid(e: Editor, id: Option<u64>) -> bool {
+    if id is .Some(n) { if e.doc.index(n) is .Some(i) { return match e.doc.marks[i].tool { .Filled | .Spotlight | .Pixelate | .Blur | .Picture => true, _ => false } } }
+    false
+}
+
+/// Shows the selected mark's color, size and style in the panel.
+priv fn Editor.adopt(mut e: Editor) {
+    if e.selected() is .Some(i) { e.color = e.doc.marks[i].color; e.width = e.doc.marks[i].width; e.style = e.doc.marks[i].style }
+}
+
+/// Notes the mark under the pointer, which gets an outline.
+priv fn Editor.hover(mut e: Editor, x: f64, y: f64) {
+    let (k, _, _) = e.fit()
+    e.over = if e.tool == .Crop { .None } else { core.pick(e.doc, e.to_pic(x, y), 7.0 / k) }
+}
+
+priv fn is_text(e: Editor, id: Option<u64>) -> bool {
+    if id is .Some(n) { if e.doc.index(n) is .Some(i) { return e.doc.marks[i].tool == .Text } }
+    false
+}
+
+priv fn Editor.slide(mut e: Editor, x: f64, y: f64, shift: bool) {
+    let p = e.to_pic(x, y)
+    let b = e.base()
+    let all = mac.Box4 { x: 0.0, y: 0.0, w: b.w, h: b.h }
+    match e.drag {
+        .Crop(h) => {
+            let ratio = if shift { 1.0 } else { core.ASPECTS[e.aspect] }
+            if ratio > 0.0 && h % 2 == 0 {
+                let o = core.handle(e.crop, (h + 4) % 8)
+                e.crop = core.within(core.span(o, core.lock_aspect(o, p, ratio)), all)
+            } else { e.crop = core.within(core.resize(e.crop, h, snap(p, all)), all) }
+        }
+        .CropMove(q) => {
+            e.crop = core.keep_inside(mac.Box4 { x: e.crop.x + p.x - q.x, y: e.crop.y + p.y - q.y, ..e.crop }, all)
+            e.drag = .CropMove(p)
+        }
+        .None => return
+        d => {
+            let .Some(i) = e.selected() else { return }
+            let m = e.doc.marks[i].clone()
+            match d {
+                .Move(q) => { if !e.moved { e.mark_undo(); e.moved = true }; e.doc.shift(i, p.x - q.x, p.y - q.y); e.drag = .Move(p) }
+                .Handle(h) => { let r = core.resize(core.bounds(m), h, p); e.doc.marks[i].a = core.pt(r.x, r.y); e.doc.marks[i].b = core.pt(r.x + r.w, r.y + r.h) }
+                .End(0) => e.doc.marks[i].a = if shift { core.lock_angle(m.b, p) } else { p }
+                .End(1) => e.doc.marks[i].b = if shift { core.lock_angle(m.a, p) } else { p }
+                // The handle sits on the curve, halfway between its ends and its control point.
+                .End(_) => e.doc.marks[i].c = core.pt(2.0 * p.x - (m.a.x + m.b.x) / 2.0, 2.0 * p.y - (m.a.y + m.b.y) / 2.0)
+                _ => match m.tool {
+                    .Pencil => e.doc.marks[i].pts.push(p)
+                    .Counter => e.doc.marks[i].a = p
+                    .Arrow | .Line => {
+                        let q = if shift { core.lock_angle(m.a, p) } else { p }
+                        e.doc.marks[i].b = q
+                        let mid = m.a.mid(q)
+                        e.doc.marks[i].c = core.pt(mid.x + (q.y - m.a.y) * 0.28, mid.y - (q.x - m.a.x) * 0.28)
+                    }
+                    .Marker => e.doc.marks[i].b = core.pt(p.x, m.a.y)
+                    _ => e.doc.marks[i].b = if shift { core.lock_aspect(m.a, p, 1.0) } else { p }
+                }
+            }
+        }
+    }
+}
+
+/// Pulls a crop edge onto the picture's own edge when it is close.
+priv fn snap(p: core.Pt, r: mac.Box4) -> core.Pt {
+    let d = std.f64.max(r.w, r.h) * 0.008
+    let x = if std.f64.abs(p.x) < d { 0.0 } else if std.f64.abs(p.x - r.w) < d { r.w } else { p.x }
+    let y = if std.f64.abs(p.y) < d { 0.0 } else if std.f64.abs(p.y - r.h) < d { r.h } else { p.y }
+    core.pt(x, y)
+}
+
+priv fn Editor.lift(mut e: Editor, smart: bool) needs { mac.Mac } {
+    let was = e.drag
+    e.drag = .None
+    if was != .New { return }
+    let .Some(i) = e.selected() else { return }
+    let m = e.doc.marks[i].clone()
+    let r = core.bounds(m)
+    let tiny = r.w < 3.0 && r.h < 3.0
+    if tiny && m.tool != .Counter {
+        let _ = e.doc.marks.remove(i) catch { _ => core.Mark {} }
+        let _ = e.undo.pop() catch { _ => core.Doc {} }
+        // A click without a drag selects what is under it.
+        let (k, _, _) = e.fit()
+        e.sel = core.pick(e.doc, m.a, 7.0 / k)
+        e.adopt()
+        return
+    }
+    match m.tool {
+        .Pencil => { e.doc.marks[i].pts = core.smooth(m.pts); e.sel = .None }
+        .Marker => {
+            // The highlighter takes the height and place of the text line it started on.
+            if smart {
+                if e.lines is .None { e.lines = .Some(mac.read_text(e.base())) }
+                if e.lines is .Some(l) {
+                    for t in l {
+                        if core.holds(core.grow(t.area, 3.0), (m.a.x + m.b.x) / 2.0, m.a.y) {
+                            let y = t.area.y + t.area.h / 2.0
+                            e.doc.marks[i].a.y = y
+                            e.doc.marks[i].b.y = y
+                            e.doc.marks[i].width = t.area.h * 1.1
+                            break
+                        }
+                    }
+                }
+            } else { e.doc.marks[i].width = m.width * 3.0 }
+            e.sel = .None
+        }
+        _ => ()
+    }
+}
+
+/// Rotates, flips or resizes the base picture and moves the annotations with it.
+priv fn Editor.turn(mut e: Editor, t: core.Turn) needs { mac.Mac } {
+    let b = e.base()
+    let (w, h) = match t { .Right => (b.h, b.w), .Scale(k) => (std.f64.round(b.w * k), std.f64.round(b.h * k)), _ => (b.w, b.h) }
+    if w < 1.0 || h < 1.0 || w > 16000.0 || h > 16000.0 { return }
+    let .Some(c) = mac.Canvas.new(w, h) else { return }
+    match t {
+        .Right => { mac.Mac.translate(c.ctx, w, 0.0); mac.Mac.rotate(c.ctx, 1.5707963267948966); c.image(b, 0.0, 0.0, b.w, b.h) }
+        .FlipH => { mac.Mac.translate(c.ctx, w, 0.0); mac.Mac.scale(c.ctx, -1.0, 1.0); c.image(b, 0.0, 0.0, b.w, b.h) }
+        .FlipV => { mac.Mac.translate(c.ctx, 0.0, h); mac.Mac.scale(c.ctx, 1.0, -1.0); c.image(b, 0.0, 0.0, b.w, b.h) }
+        .Scale(_) => c.image(b, 0.0, 0.0, w, h)
+    }
+    let p = c.pic()
+    c.free()
+    let .Some(q) = p else { return }
+    e.mark_undo()
+    e.doc.follow(t, b.w, b.h)
+    e.pics.push(q)
+    e.doc.base = e.pics.len() - 1
+    e.lines = .None
+}
+
+/// The finished picture, as copied and saved.
+pub fn Editor.output(mut e: Editor) -> Option<mac.Pic> needs { mac.Mac } {
+    e.end_typing()
+    core.render(e.doc, e.pics, art_of(e))
+}
+
+priv fn art_of(e: Editor) -> Option<mac.Pic> { match e.doc.back.fill { .Wallpaper => e.wall, .Picture => e.art, _ => .None } }
+
+pub fn Editor.free(e: Editor) needs { mac.Mac } {
+    for p in e.pics { p.free() }
+    for p in e.patches.items { p.pic.free() }
+    if e.art is .Some(p) { p.free() }
+    if e.wall is .Some(p) { p.free() }
+}
+
+/// Redraws every editor whose picture changed.
+pub fn App.draw_editors(mut a: App) needs { mac.Mac } {
+    for i in 0..a.editors.len() {
+        if !a.editors[i].stale { continue }
+        a.editors[i].stale = false
+        let (_, w, h) = a.editors[i].fit()
+        let d = a.editors[i].shown()
+        let l = core.out_size(d, a.editors[i].pics)
+        // Twice the points for Retina, but never more pixels than the picture has.
+        let px = std.f64.min(std.f64.min(w * 2.0, l.w), 4000.0)
+        if mac.Canvas.new(px, h * px / w) is .Some(c) {
+            let art = art_of(a.editors[i])
+            let ps = std.mem.replace(mut a.editors[i].patches, core.Patches {})
+            core.paint(c, d, a.editors[i].pics, art, px / l.w, mut ps)
+            a.editors[i].patches = move ps
+            if c.pic() is .Some(p) { a.upload(.Editor(a.editors[i].id), 0, p, true); p.free() }
+            c.free()
+        }
+    }
+}
+
+/// Saves the current result over the history entry, or adds one.
+priv fn App.settle(mut a: App, i: u64) -> Option<core.Item> needs { mac.Mac, std.sys.Fs, std.sys.Clock } {
+    let .Some(p) = a.editors[i].output() else { a.say("The picture could not be drawn"); return .None }
+    let it = a.keep(p, 144.0)
+    p.free()
+    it.name = a.editors[i].name.clone()
+    .Some(it)
+}
+
+pub fn App.ed_do(mut a: App, id: u64, move m: EdDo) needs { mac.Mac, objc.BlockRuntime, std.sys.Fs, std.sys.Clock, ui.desktop.Host } {
+    let .Some(i) = a.editor(id) else { return }
+    let was_stale = a.editors[i].stale
+    a.editors[i].stale = true
+    let done = match m { .Tool(_) | .Turn(_) | .AddFile | .AddItem(_) | .Resize | .Save | .SaveAs | .Project | .Copy | .Close => true, _ => false }
+    if done { a.pop = .None }
+    match move m {
+        .Tool(t) => {
+            a.editors[i].end_typing()
+            if a.editors[i].tool != t { a.editors[i].style = 0 }
+            if t == .Crop && a.editors[i].tool != .Crop { a.editors[i].prev = a.editors[i].tool }
+            for g in 0..3u64 { if kin(g).contains(t) { a.editors[i].recent[g] = t } }
+            a.editors[i].tool = t
+            a.editors[i].sel = .None
+            if t == .Crop { let b = a.editors[i].base(); a.editors[i].crop = a.editors[i].doc.view_box(b.w, b.h) }
+        }
+        .Style(s) => {
+            a.editors[i].style = s
+            if a.editors[i].selected() is .Some(k) { a.editors[i].mark_undo(); a.editors[i].doc.marks[k].style = s; if a.editors[i].doc.marks[k].tool == .Text { a.editors[i].size_text_mark(k) } }
+        }
+        .Color(c) => {
+            a.editors[i].color = c
+            a.set.color = c
+            if a.editors[i].selected() is .Some(k) { a.editors[i].mark_undo(); a.editors[i].doc.marks[k].color = c }
+        }
+        .Width(w) => {
+            a.editors[i].width = w
+            a.set.width = w
+            if a.editors[i].selected() is .Some(k) { a.editors[i].doc.marks[k].width = w; if a.editors[i].doc.marks[k].tool == .Text { a.editors[i].size_text_mark(k) } }
+        }
+        .Down(x, y, n) => a.editors[i].press(x, y, n)
+        .Move(x, y, shift) => { if a.editors[i].drag == .None { a.editors[i].stale = was_stale; a.editors[i].hover(x, y) } else { a.editors[i].slide(x, y, shift) } }
+        .Up(_, _) => a.editors[i].lift(a.set.smart_marker)
+        .Wheel(d) => a.editors[i].zoom = std.f64.clamp(a.editors[i].zoom * (1.0 + d * 0.01), 0.2, 12.0)
+        .Zoom(z) => a.editors[i].zoom = z
+        .Sized(w, h) => { a.editors[i].w = w; a.editors[i].h = h }
+        .Type(s) => {
+            if a.editors[i].typing {
+                if a.editors[i].selected() is .Some(k) { a.editors[i].doc.marks[k].text.push(s); a.editors[i].size_text_mark(k) }
+            }
+        }
+        .Text(s) => { if a.editors[i].selected() is .Some(k) { a.editors[i].doc.marks[k].text = s.clone(); a.editors[i].size_text_mark(k) } }
+        .Key(k, _) => a.editors[i].press_key(k)
+        .Undo => {
+            a.editors[i].typing = false
+            let d = a.editors[i].undo.pop() catch { _ => return }
+            let was = std.mem.replace(mut a.editors[i].doc, move d)
+            a.editors[i].redo.push(move was)
+            a.editors[i].sel = .None
+        }
+        .Redo => {
+            let d = a.editors[i].redo.pop() catch { _ => return }
+            let was = std.mem.replace(mut a.editors[i].doc, move d)
+            a.editors[i].undo.push(move was)
+            a.editors[i].sel = .None
+        }
+        .Delete => a.editors[i].erase()
+        .Duplicate => {
+            if a.editors[i].selected() is .Some(k) {
+                a.editors[i].mark_undo()
+                let c = a.editors[i].doc.marks[k].clone()
+                c.id = a.editors[i].doc.next_id
+                a.editors[i].doc.next_id += 1
+                a.editors[i].sel = .Some(c.id)
+                a.editors[i].doc.marks.push(move c)
+                let n = a.editors[i].doc.marks.len() - 1
+                a.editors[i].doc.shift(n, 24.0, 24.0)
+            }
+        }
+        .Back(b) => {
+            a.editors[i].mark_undo()
+            if b.balance && !a.editors[i].doc.back.balance {
+                let p = a.editors[i].base()
+                let g = core.margins(p.pixels(), p.w.to_u64(), p.h.to_u64())
+                a.editors[i].doc.crop = core.balance(g, p.w.to_u64(), p.h.to_u64())
+            } else if !b.balance && a.editors[i].doc.back.balance { a.editors[i].doc.crop = mac.Box4 {} }
+            if b.fill == .Wallpaper && a.editors[i].wall is .None { a.editors[i].wall = take_wallpaper() }
+            a.set.back = b.clone()
+            a.editors[i].doc.back = move b
+        }
+        .Art => {
+            if pick_picture() is .Some(path) {
+                if a.editors[i].art is .Some(p) { p.free() }
+                a.editors[i].art = mac.read_pic(path)
+                a.editors[i].mark_undo()
+                a.editors[i].doc.back.fill = .Picture
+                a.editors[i].doc.back.on = true
+                a.editors[i].doc.back.picture = path
+            }
+        }
+        .SaveLook => { a.set.looks.push(a.editors[i].doc.back.clone()); a.save_settings(); a.say("Preset saved") }
+        .Look(n) => { if n < a.set.looks.len() { a.editors[i].mark_undo(); a.editors[i].doc.back = a.set.looks[n].clone() } }
+        .Aspect(n) => {
+            a.editors[i].aspect = n
+            let r = core.ASPECTS[n]
+            if r > 0.0 {
+                let b = a.editors[i].base()
+                let w = std.f64.min(b.w, b.h * r)
+                a.editors[i].crop = mac.Box4 { x: (b.w - w) / 2.0, y: (b.h - w / r) / 2.0, w, h: w / r }
+            }
+        }
+        .CropDone => {
+            a.editors[i].mark_undo()
+            let r = a.editors[i].crop
+            let b = a.editors[i].base()
+            a.editors[i].doc.crop = if r.w > b.w - 1.0 && r.h > b.h - 1.0 { mac.Box4 {} } else { mac.Box4 { x: std.f64.round(r.x), y: std.f64.round(r.y), w: std.f64.max(1.0, std.f64.round(r.w)), h: std.f64.max(1.0, std.f64.round(r.h)) } }
+            a.editors[i].tool = a.editors[i].prev
+        }
+        .CropCancel => a.editors[i].tool = a.editors[i].prev
+        .Turn(t) => a.editors[i].turn(t)
+        .SizeText(s) => a.editors[i].size_text = move s
+        .Resize => {
+            let w = std.num.parse_f64(a.editors[i].size_text) catch { _ => 0.0 }
+            let b = a.editors[i].base()
+            let v = a.editors[i].doc.view_box(b.w, b.h)
+            if w >= 1.0 { a.editors[i].turn(.Scale(w / v.w)); a.editors[i].size_text = "" }
+        }
+        .AddFile => { if pick_picture() is .Some(path) { if mac.read_pic(path) is .Some(p) { a.editors[i].add_pic(p) } } }
+        .AddItem(n) => { if a.after(n) is .Some(it) { if mac.read_pic(it.path) is .Some(p) { a.editors[i].add_pic(p) } else { a.say("The picture could not be read") } } }
+        .Paste => { if mac.paste_pic() is .Some(p) { a.editors[i].add_pic(p) } }
+        .Sampler => { a.next_color = id; mac.pick_color() }
+        .KeepColor => { if !a.set.colors.contains(a.editors[i].color) { a.set.colors.push(a.editors[i].color); while a.set.colors.len() > 8 { let _ = a.set.colors.remove(0) catch { _ => mac.Rgba {} } }; a.save_settings() } }
+        .Copy => {
+            // Copying finishes the job, so the editor and the picture's card go away.
+            if a.settle(i) is .Some(it) {
+                mac.copy_file(it.path)
+                a.say("Copied")
+                a.drop_card(a.editors[i].item)
+                a.ed_do(id, .Close)
+            }
+        }
+        .Save => { if a.settle(i) is .Some(it) { if a.export(it) is .Some(_) { a.say("Saved to ${a.set.folder}") } else { a.say("Could not save to ${a.set.folder}") } } }
+        .SaveAs => {
+            let ext = a.set.format.ext()
+            let got = ui.desktop.save_file(ui.desktop.SaveFileOptions { directory: .Some(a.set.folder.clone()), default_name: .Some("${a.editors[i].name}.$ext"), allowed_extensions: ["png", "jpg", "heic", "tiff"] }) catch { _ => .None }
+            if got is .Some(path) {
+                let f: mac.Format = match extension(path) { "jpg" => .Jpeg, "heic" => .Heic, "tiff" => .Tiff, _ => .Png }
+                if a.editors[i].output() is .Some(p) { if !mac.write_pic(p, path, f, a.set.quality, 144.0) { a.say("That file could not be written") }; p.free() }
+            }
+        }
+        .Project => {
+            let got = ui.desktop.save_file(ui.desktop.SaveFileOptions { directory: .Some(a.set.folder.clone()), default_name: .Some("${a.editors[i].name}.nottam"), allowed_extensions: ["nottam"] }) catch { _ => .None }
+            if got is .Some(path) { if a.save_project(i, path) { a.say("Project saved") } else { a.say("The project could not be written") } }
+        }
+        .Drag => { if a.settle(i) is .Some(it) { a.drag_out(.Editor(id), it) } }
+        .Share(x, y) => { if a.settle(i) is .Some(it) { mac.share(title(.Editor(id)), it.path, x, y) } }
+        .Pin => { if a.settle(i) is .Some(it) { a.pin_item(it) } }
+        .Close => {
+            a.editors[i].free()
+            let _ = a.editors.remove(i) catch { _ => return }
+            a.gone.push(.Editor(id))
+            a.pop = .None
+            a.save_settings()
+        }
+    }
+}
+
+priv fn Editor.erase(mut e: Editor) {
+    if e.selected() is .Some(k) { e.mark_undo(); let _ = e.doc.marks.remove(k) catch { _ => core.Mark {} } }
+    e.sel = .None
+    e.typing = false
+}
+
+priv fn Editor.press_key(mut e: Editor, k: ui.KeyIn) needs { mac.Mac } {
+    let .Some(i) = e.selected() else {
+        if k is .Escape { if e.tool == .Crop { e.tool = e.prev } }
+        return
+    }
+    if e.typing {
+        match k {
+            .Backspace => { let t = e.doc.marks[i].text.clone(); e.doc.marks[i].text = drop_last(t); e.size_text_mark(i) }
+            .Space => { e.doc.marks[i].text.push(" "); e.size_text_mark(i) }
+            .Enter => { e.doc.marks[i].text.push("\n"); e.size_text_mark(i) }
+            .Escape => e.end_typing()
+            _ => ()
+        }
+        return
+    }
+    match k {
+        .Backspace | .Delete => e.erase()
+        .Escape => e.sel = .None
+        .Left => e.doc.shift(i, -1.0, 0.0)
+        .Right => e.doc.shift(i, 1.0, 0.0)
+        .Up => e.doc.shift(i, 0.0, -1.0)
+        .Down => e.doc.shift(i, 0.0, 1.0)
+        _ => ()
+    }
+}
+
+/// `s` without its last character, whatever that character's length in bytes.
+pub fn drop_last(s: str) -> str {
+    let n = s.len()
+    if n == 0 { return "" }
+    n -= 1
+    while n > 0 && s.byte(n) >= 128 && s.byte(n) < 192 { n -= 1 }
+    s[0..n].clone()
+}
+
+/// Adds a picture on top, so several screenshots can be combined.
+pub fn Editor.add_pic(mut e: Editor, p: mac.Pic) {
+    e.mark_undo()
+    let b = e.base()
+    let v = e.doc.view_box(b.w, b.h)
+    let k = std.f64.min(1.0, std.f64.min(v.w * 0.7 / p.w, v.h * 0.7 / p.h))
+    e.pics.push(p)
+    let id = e.doc.next_id
+    e.doc.next_id += 1
+    let at = core.pt(v.x + (v.w - p.w * k) / 2.0, v.y + (v.h - p.h * k) / 2.0)
+    e.doc.marks.push(core.Mark { id, tool: .Picture, a: at, b: at.add(p.w * k, p.h * k), pic: e.pics.len() - 1 })
+    e.sel = .Some(id)
+    if e.tool == .Crop { e.tool = e.prev }
+    e.stale = true
+}
+
+priv fn App.save_project(mut a: App, i: u64, path: str) -> bool needs { mac.Mac, std.sys.Fs } {
+    a.editors[i].end_typing()
+    let out = core.Project { doc: a.editors[i].doc.clone() }
+    let tmp = "${a.dir}/project.png"
+    for p in a.editors[i].pics {
+        if !mac.write_pic(p, tmp, .Png, 1.0, 72.0) { return false }
+        let bytes = std.sys.Fs.read(tmp) catch { _ => return false }
+        out.pictures.push(std.enc.base64_str(bytes, .Standard))
+    }
+    std.sys.Fs.remove(tmp) catch { _ => () }
+    std.sys.write_text(path, std.json.encode(out)) catch { _ => return false }
+    true
+}
+
+pub fn pick_picture() -> Option<str> needs { ui.desktop.Host } {
+    let got = ui.desktop.open_files(ui.desktop.OpenFileOptions { allowed_extensions: ["png", "jpg", "jpeg", "heic", "tiff", "webp"] }) catch { _ => .None }
+    if got is .Some(l) { if l.len() > 0 { return .Some(l[0].clone()) } }
+    .None
+}
+
+priv fn take_wallpaper() -> Option<mac.Pic> needs { mac.Mac, objc.BlockRuntime } {
+    if !mac.Mac.screen_access() { return .None }
+    let .Some(c) = mac.content() else { return .None }
+    let (x, y) = mac.mouse()
+    let p = mac.shoot_wallpaper(c, mac.display_at(x, y))
+    mac.Mac.release(c)
+    p
+}

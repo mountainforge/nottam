@@ -1,0 +1,32 @@
+/// Nottam lives in the menu bar. This opens it and runs its loop.
+namespace nottam
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { mac.Mac, objc.BlockSys, objc.DarwinBlockRuntime, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
+        let first = mac.Mac.pool_push()
+        mac.open_notes()
+        let home = std.sys.home_dir() ?? { std.sys.Stdio.eprintln("No home folder"); return 1 }
+        let r = ui.app.Runner.open<app.Win, app.Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let a = app.start("$home/Library/Application Support/Nottam")
+        mac.listen_urls(a.target)
+        mac.Mac.pool_pop(first)
+        // Anything named on the command line opens straight away: a picture, a project or a link.
+        let named = std.os.args()
+        for i in 0..named.len() { if named[i].starts_with("nottam://") { a.follow_link(named[i]) } else { a.open_path(named[i]) } }
+        let first_turn = true
+        loop {
+            let pool = mac.Mac.pool_push()
+            let ph = mac.primary_height()
+            let on = r.next(mut a, { s, mut sh => s.windows(ph, mut sh) }, { w, s, mut v => s.draw(w, mut v) }, { mut s, move m, mut c => s.on(move m, mut c) })
+            if on { a.sync(mut r) }
+            if first_turn { first_turn = false; mac.listen_reopen(a.target) }
+            mac.Mac.pool_pop(pool)
+            if !on { break }
+        }
+        a.save_settings()
+        a.save_history()
+        0
+    }
+}

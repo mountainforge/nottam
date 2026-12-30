@@ -1,0 +1,32 @@
+/// Draws the app icon: selection corners around a lens, on a blue tile.
+/// `blood build dev.icon.main -o build/icon && ./build/icon build/icon.png`
+namespace dev.icon
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { mac.Mac } {
+        let pool = mac.Mac.pool_push()
+        defer mac.Mac.pool_pop(pool)
+        let args = std.os.args()
+        if args.len() < 1 { return 2 }
+        let c = mac.Canvas.new(1024.0, 1024.0) ?? { return 3 }
+        let white = mac.rgb(0xffffff)
+        // macOS icons keep a 100 point margin around an 824 point tile.
+        c.fill_round(100.0, 100.0, 824.0, 824.0, 186.0, mac.rgb(0x2563eb))
+        c.fill_round(100.0, 100.0, 824.0, 824.0, 186.0, mac.rgb(0x3b82f6).fade(0.55))
+        // Four corners, each a bar across and a bar down.
+        let long: f64 = 150.0
+        let thick: f64 = 46.0
+        for i in 0..4u64 {
+            let right = i % 2 == 1
+            let low = i > 1
+            let x = if right { 744.0 } else { 280.0 }
+            let y = if low { 744.0 } else { 280.0 }
+            c.fill_round(if right { x - long } else { x }, if low { y - thick } else { y }, long, thick, thick / 2.0, white)
+            c.fill_round(if right { x - thick } else { x }, if low { y - long } else { y }, thick, long, thick / 2.0, white)
+        }
+        c.fill_round(402.0, 402.0, 220.0, 220.0, 110.0, white)
+        c.fill_round(452.0, 452.0, 120.0, 120.0, 60.0, mac.rgb(0x2563eb))
+        let p = c.pic() ?? { return 4 }
+        if mac.write_pic(p, args[0], .Png, 1.0, 72.0) { 0 } else { 5 }
+    }
+}

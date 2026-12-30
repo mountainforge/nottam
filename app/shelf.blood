@@ -1,0 +1,340 @@
+/// Finished captures: files, history, the corner cards and pinned pictures.
+namespace app
+
+pub fn App.save_settings(a: App) needs { std.sys.Fs } {
+    std.sys.write_text("${a.dir}/settings.json", std.json.encode(a.set)) catch { _ => () }
+}
+
+pub fn App.save_history(a: App) needs { std.sys.Fs } {
+    std.sys.write_text("${a.dir}/history.json", std.json.encode(a.hist)) catch { _ => () }
+}
+
+pub fn seconds() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+priv fn exists(p: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(p) catch { _ => false } }
+
+/// `dir/name.ext`, with a number added when that file is already there.
+pub fn free_path(dir: str, name: str, ext: str) -> str needs { std.sys.Fs } {
+    let p = "$dir/$name.$ext"
+    let n: u64 = 2
+    while exists(p) {
+        p = "$dir/$name $n.$ext"
+        n += 1
+    }
+    p
+}
+
+pub fn copy_file(from: str, to: str) -> bool needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(from) catch { _ => return false }
+    std.sys.Fs.write(to, bytes) catch { _ => return false }
+    true
+}
+
+/// Keeps a picture in the history folder and returns its entry.
+pub fn App.keep(mut a: App, p: mac.Pic, dpi: f64) -> core.Item needs { mac.Mac, std.sys.Fs, std.sys.Clock } {
+    let id = a.fresh_id()
+    let name = "${a.set.name} ${mac.stamp("yyyy-MM-dd 'at' HH.mm.ss")}"
+    let path = "${a.dir}/Captures/$id.${a.set.format.ext()}"
+    let _ = mac.write_pic(p, path, a.set.format, a.set.quality, dpi)
+    let it = core.Item { id, path, name, w: p.w, h: p.h, at: seconds() }
+    a.hist.items.insert(0, it.clone()) catch { _ => () }
+    a.save_history()
+    it
+}
+
+/// Runs the after-capture actions for a new picture. Takes over `p`.
+pub fn App.deliver(mut a: App, p: mac.Pic, scale: f64) needs { mac.Mac, std.sys.Fs, std.sys.Clock } {
+    let shot = p
+    if a.set.half && scale > 1.0 {
+        if mac.Canvas.new(p.w / scale, p.h / scale) is .Some(c) {
+            c.image(p, 0.0, 0.0, c.w.to_f64(), c.h.to_f64())
+            if c.pic() is .Some(q) { p.free(); shot = q }
+            c.free()
+        }
+    }
+    let it = a.keep(shot, if a.set.half { 72.0 } else { 72.0 * scale })
+    if a.set.sound { mac.play_shutter() }
+    if a.set.auto_copy { mac.copy_file(it.path) }
+    if a.set.auto_save { let _ = a.export(it) }
+    if a.set.show_card { a.show_card(it, shot) }
+    if a.set.auto_pin { a.pin_item(it) }
+    if a.set.auto_edit { a.open_editor(it) }
+    shot.free()
+}
+
+pub fn App.show_card(mut a: App, it: core.Item, p: mac.Pic) needs { mac.Mac } {
+    if p.fit(a.set.card_size * 2.0) is .Some(t) {
+        a.upload(.Cards, it.id, t, true)
+        t.free()
+    }
+    a.hide_cards = false
+    let (mx, my) = mac.mouse()
+    a.card_on = mac.display_at(mx, my)
+    a.cards.push(Card { item: it.clone(), born: a.now, ratio: std.f64.clamp(p.w / p.h, 0.6, 3.0) })
+    while a.cards.len() > 5 { a.drop_card(a.cards[0].item.id) }
+}
+
+pub fn App.drop_card(mut a: App, id: u64) {
+    if a.card(id) is .Some(i) {
+        let _ = a.cards.remove(i) catch { _ => return }
+        a.closed.push(id)
+        a.texes.retain { t => !(t.win == .Cards && t.key == id) }
+    }
+}
+
+/// The first frame of a video, or the picture itself.
+pub fn preview(it: core.Item) -> Option<mac.Pic> needs { mac.Mac } {
+    if it.kind != .Video { return mac.read_pic(it.path) }
+    let .Some(m) = mac.open_movie(it.path) else { return .None }
+    let f = m.frame(0.1, 1.0, 1200.0)
+    m.free()
+    f
+}
+
+/// Brings back the card that was closed last.
+pub fn App.reopen_card(mut a: App) needs { mac.Mac } {
+    while a.closed.len() > 0 {
+        let id = a.closed.pop() catch { _ => return }
+        if a.after(id) is .Some(it) {
+            if preview(it) is .Some(p) { a.show_card(it, p); p.free(); return }
+        }
+    }
+    a.say("Nothing to bring back")
+}
+
+/// Copies an item to the save folder and returns where it went.
+pub fn App.export(a: App, it: core.Item) -> Option<str> needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(a.set.folder) catch { _ => () }
+    let to = free_path(a.set.folder, it.name, extension(it.path))
+    if copy_file(it.path, to) { .Some(to) } else { .None }
+}
+
+pub fn extension(p: str) -> str {
+    let i = p.rfind(".") catch { _ => return "" }
+    p[i + 1..p.len()].lower()
+}
+
+/// Recognises text in a picture and copies it.
+pub fn App.read_out(mut a: App, p: mac.Pic) needs { mac.Mac } {
+    let out = ""
+    if a.set.codes { for s in mac.read_codes(p) { if out.len() > 0 { out.push("\n") }; out.push(s) } }
+    let gap = if a.set.one_line { " " } else { "\n" }
+    for b in mac.read_text(p) { if out.len() > 0 { out.push(gap) }; out.push(b.text) }
+    if out.len() == 0 { a.say("No text found"); return }
+    mac.copy_text(out)
+    a.say("Text copied")
+}
+
+pub fn App.card_do(mut a: App, id: u64, move m: CardDo) needs { mac.Mac, std.sys.Fs } {
+    let .Some(i) = a.card(id) else { return }
+    let it = a.cards[i].item.clone()
+    match move m {
+        .Hover(on) => a.cards[i].hover = on
+        .Press(x, y) => a.cards[i].press = .Some(core.pt(x, y))
+        .Move(x, y) => {
+            a.cards[i].hover = true
+            if a.cards[i].press is .Some(p) {
+                if p.dist(core.pt(x, y)) > 6.0 {
+                    a.cards[i].press = .None
+                    a.drag_out(.Cards, it)
+                }
+            }
+        }
+        .Up => a.cards[i].press = .None
+        .Swipe(dx) => {
+            a.cards[i].slide += dx
+            if std.f64.abs(a.cards[i].slide) > 90.0 { a.drop_card(id) }
+        }
+        .Copy => { mac.copy_file(it.path); a.say("Copied"); a.drop_card(id) }
+        .Save => { if a.export(it) is .Some(p) { a.say("Saved to ${a.set.folder}") } else { a.say("Could not save to ${a.set.folder}") }; a.drop_card(id) }
+        .Edit => { if it.kind == .Image { a.open_editor(it) } else { a.open_studio(it) }; a.drop_card(id) }
+        .Pin => { a.pin_item(it); a.drop_card(id) }
+        .Text => { if mac.read_pic(it.path) is .Some(p) { a.read_out(p); p.free() } }
+        .Trash => { a.drop_card(id); a.erase(id) }
+        .Close => a.drop_card(id)
+    }
+}
+
+/// Starts a system drag of the item's file, named the way it would be saved.
+pub fn App.drag_out(mut a: App, w: Win, it: core.Item) needs { mac.Mac, std.sys.Fs } {
+    let dir = "${a.dir}/Drag"
+    std.sys.Fs.make_dir_all(dir) catch { _ => () }
+    let to = "$dir/${it.name}.${extension(it.path)}"
+    let file = if copy_file(it.path, to) { to } else { it.path.clone() }
+    let p = preview(it)
+    let _ = mac.drag_file(title(w), file, p, a.target)
+    if p is .Some(x) { x.free() }
+}
+
+/// Deletes a capture for good, with its file.
+pub fn App.erase(mut a: App, id: u64) needs { std.sys.Fs } {
+    if a.hist.find(id) is .Some(i) {
+        std.sys.Fs.remove(a.hist.items[i].path) catch { _ => () }
+        if a.hist.items[i].track.len() > 0 { std.sys.Fs.remove(a.hist.items[i].track) catch { _ => () } }
+        let _ = a.hist.items.remove(i) catch { _ => return }
+        a.save_history()
+    }
+    a.texes.retain { t => !(t.win == .History && t.key == id) }
+}
+
+/// Deletes captures past the age limit. Looks at most once an hour, also across restarts.
+pub fn App.sweep(mut a: App) needs { std.sys.Fs, std.sys.Clock } {
+    if a.set.max_age == 0 { return }
+    let now = seconds()
+    let note = "${a.dir}/last-cleanup"
+    let last = std.num.parse_i64(std.sys.Fs.read_text(note) catch { _ => "0" }) catch { _ => 0 }
+    // A little slack, since the hourly timer can fire a moment early. A later time means the clock was set back.
+    if last <= now && now - last < 3590 { return }
+    std.sys.write_text(note, "$now") catch { _ => () }
+    // What is open stays until a later look.
+    let busy: Vec<u64> = []
+    for c in a.cards { busy.push(c.item.id) }
+    for p in a.pins { busy.push(p.item) }
+    for e in a.editors { busy.push(e.item) }
+    if a.studio is .Some(s) { busy.push(s.item.id) }
+    let old = a.hist.expired(now, a.set.max_age, busy)
+    if old.len() > 0 {
+        for i in a.hist.items {
+            if !old.contains(i.id) { continue }
+            std.sys.Fs.remove(i.path) catch { _ => () }
+            if i.track.len() > 0 { std.sys.Fs.remove(i.track) catch { _ => () } }
+        }
+        a.hist.items.retain { i => !old.contains(i.id) }
+        a.texes.retain { t => !(t.win == .History && old.contains(t.key)) }
+        a.save_history()
+    }
+    // Copies made for dragging into other apps.
+    let dir = "${a.dir}/Drag"
+    for f in std.sys.Fs.list(dir) catch { _ => [] } {
+        let path = "$dir/${f.name}"
+        let st = std.sys.Fs.stat(path) catch { _ => continue }
+        if now - st.modified.ns / 1_000_000_000 > a.set.max_age.to_i64() * 86400 { std.sys.Fs.remove(path) catch { _ => () } }
+    }
+}
+
+// ---- Pins
+
+pub fn App.pin_item(mut a: App, it: core.Item) needs { mac.Mac } {
+    if it.kind != .Image { a.say("Only pictures can be pinned"); return }
+    if mac.read_pic(it.path) is .Some(p) { a.pin_pic(p, it.id) }
+}
+
+/// Floats a picture above other windows. Takes over `p`.
+pub fn App.pin_pic(mut a: App, p: mac.Pic, item: u64) needs { mac.Mac } {
+    let (mx, my) = mac.mouse()
+    let d = mac.display_at(mx, my)
+    let k = std.f64.min(1.0 / d.scale, std.f64.min(d.visible.w * 0.6 / p.w, d.visible.h * 0.6 / p.h))
+    let w = std.f64.max(40.0, p.w * k)
+    let h = std.f64.max(40.0, p.h * k)
+    let id = a.fresh_id()
+    let off = (a.pins.len() % 6).to_f64() * 24.0
+    let at = mac.Box4 { x: d.visible.x + (d.visible.w - w) / 2.0 + off, y: d.visible.y + (d.visible.h - h) / 2.0 + off, w, h }
+    a.upload(.Pin(id), 0, p, true)
+    a.fresh.push(.Pin(id))
+    a.pins.push(Pin { id, pic: p, item, at })
+    a.remenu = true
+}
+
+pub fn App.pin_do(mut a: App, id: u64, move m: PinDo) needs { mac.Mac } {
+    let .Some(i) = a.pin(id) else { return }
+    let w = mac.window(title(.Pin(id)))
+    match move m {
+        .Hover(on) => a.pins[i].hover = on
+        .Grab(x, y) => a.pins[i].grab = .Some(core.pt(x, y))
+        .Move => {
+            a.pins[i].hover = true
+            if a.pins[i].grab is .Some(g) {
+                let (mx, my) = mac.mouse()
+                a.pins[i].at.x = mx - g.x
+                a.pins[i].at.y = my - g.y
+            }
+        }
+        .Drop => a.pins[i].grab = .None
+        .Zoom(f) => {
+            let r = a.pins[i].at
+            let ratio = a.pins[i].pic.h / a.pins[i].pic.w
+            let nw = std.f64.clamp(r.w * f, 40.0, 3000.0)
+            a.pins[i].at = mac.Box4 { x: r.x + (r.w - nw) / 2.0, y: r.y + (r.h - nw * ratio) / 2.0, w: nw, h: nw * ratio }
+        }
+        .Alpha(d) => {
+            a.pins[i].alpha = std.f64.clamp(a.pins[i].alpha + d, 0.15, 1.0)
+            if w is .Some(x) { mac.Mac.set_alpha(x, a.pins[i].alpha) }
+        }
+        .Nudge(dx, dy) => { a.pins[i].at.x += dx; a.pins[i].at.y += dy }
+        .Lock => {
+            a.pins[i].locked = !a.pins[i].locked
+            if w is .Some(x) { mac.Mac.set_click_through(x, a.pins[i].locked) }
+            if a.pins[i].locked { a.say("Locked. Unlock from the menu bar.") }
+            a.remenu = true
+        }
+        .Copy => { if a.after(a.pins[i].item) is .Some(it) { mac.copy_file(it.path); a.say("Copied") } }
+        .Edit => { if a.after(a.pins[i].item) is .Some(it) { a.open_editor(it) } }
+        .Close => {
+            a.pins[i].pic.free()
+            let _ = a.pins.remove(i) catch { _ => return }
+            a.forget(.Pin(id))
+            a.remenu = true
+        }
+    }
+}
+
+pub fn App.unlock_pins(mut a: App) needs { mac.Mac } {
+    for i in 0..a.pins.len() {
+        a.pins[i].locked = false
+        if mac.window(title(.Pin(a.pins[i].id))) is .Some(x) { mac.Mac.set_click_through(x, false) }
+    }
+    a.remenu = true
+}
+
+// ---- History window
+
+pub fn App.shown_items(a: App) -> Vec<core.Item> {
+    let out: Vec<core.Item> = []
+    for i in a.hist.items {
+        let ok = match a.filter { 1 => i.kind == .Image, 2 => i.kind == .Video, 3 => i.kind == .Gif, _ => true }
+        if ok && out.len() < 60 { out.push(i.clone()) }
+    }
+    out
+}
+
+/// The newest pictures, for adding to another one.
+pub fn App.library(a: App) -> Vec<core.Item> {
+    let out: Vec<core.Item> = []
+    for i in a.hist.items { if i.kind == .Image && out.len() < 60 { out.push(i.clone()) } }
+    out
+}
+
+/// Loads small pictures of `items` into window `win`, a few each turn so it opens quickly.
+pub fn App.load_thumbs(mut a: App, win: Win, items: [core.Item]) needs { mac.Mac } {
+    let n: u64 = 0
+    for it in items {
+        if !(a.tex(win, it.id).is_none()) { continue }
+        let waiting = false
+        for u in a.uploads { if u.win == win && u.key == it.id { waiting = true } }
+        if waiting { continue }
+        if n >= 4 { return }
+        if preview(it) is .Some(p) {
+            n += 1
+            if p.fit(360.0) is .Some(t) { a.upload(win, it.id, t, true); t.free() }
+            p.free()
+        }
+    }
+}
+
+pub fn App.hist_do(mut a: App, move m: HistDo) needs { mac.Mac, std.sys.Fs, ui.desktop.Host } {
+    match move m {
+        .Filter(n) => a.filter = n
+        .Close => { a.show_history = false; a.forget(.History) }
+        .Show(id) => { if a.after(id) is .Some(it) { if preview(it) is .Some(p) { a.show_card(it, p); p.free() } } }
+        .Copy(id) => { if a.after(id) is .Some(it) { mac.copy_file(it.path); a.say("Copied") } }
+        .Edit(id) => { if a.after(id) is .Some(it) { if it.kind == .Image { a.open_editor(it) } else { a.open_studio(it) } } }
+        .Pin(id) => { if a.after(id) is .Some(it) { a.pin_item(it) } }
+        .Reveal(id) => { if a.after(id) is .Some(it) { ui.desktop.reveal_file(it.path) catch { _ => a.say("The file is missing") } } }
+        .Delete(id) => a.erase(id)
+        .Clear => {
+            let ids: Vec<u64> = []
+            for i in a.hist.items { ids.push(i.id) }
+            for id in ids { a.erase(id) }
+        }
+    }
+}

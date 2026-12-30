@@ -1,0 +1,111 @@
+/// Points, rectangles and the small geometry the capture overlay and editor share.
+namespace core
+
+@derive(Copy, Eq, std.Json, Show) pub struct Pt { pub x: f64 = 0.0, pub y: f64 = 0.0 }
+
+pub fn pt(x: f64, y: f64) -> Pt { Pt { x, y } }
+pub fn Pt.dist(a: Pt, b: Pt) -> f64 { std.f64.hypot(a.x - b.x, a.y - b.y) }
+pub fn Pt.mid(a: Pt, b: Pt) -> Pt { Pt { x: (a.x + b.x) / 2.0, y: (a.y + b.y) / 2.0 } }
+pub fn Pt.add(a: Pt, dx: f64, dy: f64) -> Pt { Pt { x: a.x + dx, y: a.y + dy } }
+
+pub fn span(a: Pt, b: Pt) -> mac.Box4 {
+    mac.Box4 { x: std.f64.min(a.x, b.x), y: std.f64.min(a.y, b.y), w: std.f64.abs(a.x - b.x), h: std.f64.abs(a.y - b.y) }
+}
+pub fn holds(r: mac.Box4, x: f64, y: f64) -> bool { x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h }
+pub fn grow(r: mac.Box4, d: f64) -> mac.Box4 { mac.Box4 { x: r.x - d, y: r.y - d, w: r.w + d * 2.0, h: r.h + d * 2.0 } }
+
+/// The part of `r` inside `lim`.
+pub fn within(r: mac.Box4, lim: mac.Box4) -> mac.Box4 {
+    let x0 = std.f64.max(r.x, lim.x)
+    let y0 = std.f64.max(r.y, lim.y)
+    let x1 = std.f64.min(r.x + r.w, lim.x + lim.w)
+    let y1 = std.f64.min(r.y + r.h, lim.y + lim.h)
+    mac.Box4 { x: x0, y: y0, w: std.f64.max(0.0, x1 - x0), h: std.f64.max(0.0, y1 - y0) }
+}
+
+/// Moves `r` so it stays inside `lim` without changing its size.
+pub fn keep_inside(r: mac.Box4, lim: mac.Box4) -> mac.Box4 {
+    let x = std.f64.max(lim.x, std.f64.min(r.x, lim.x + lim.w - r.w))
+    let y = std.f64.max(lim.y, std.f64.min(r.y, lim.y + lim.h - r.h))
+    mac.Box4 { x, y, ..r }
+}
+
+pub const ASPECTS: [f64; 7] = [0.0, 1.0, 1.3333333333, 1.5, 1.7777777778, 0.5625, 0.8]
+pub const ASPECT_NAMES: [str; 7] = ["Free", "1:1", "4:3", "3:2", "16:9", "9:16", "4:5"]
+
+/// The corner opposite `a` after locking the drag from `a` to `b` to `aspect` (0 is free).
+pub fn lock_aspect(a: Pt, b: Pt, aspect: f64) -> Pt {
+    if aspect <= 0.0 { return b }
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let w = std.f64.max(std.f64.abs(dx), std.f64.abs(dy) * aspect)
+    let h = w / aspect
+    Pt { x: a.x + (if dx < 0.0 { 0.0 - w } else { w }), y: a.y + (if dy < 0.0 { 0.0 - h } else { h }) }
+}
+
+/// The end point turned to the nearest 45 degrees, for Shift-drawn lines.
+pub fn lock_angle(a: Pt, b: Pt) -> Pt {
+    let d = a.dist(b)
+    let step = 0.7853981633974483
+    let t = std.f64.round(std.f64.atan2(b.y - a.y, b.x - a.x) / step) * step
+    Pt { x: a.x + std.f64.cos(t) * d, y: a.y + std.f64.sin(t) * d }
+}
+
+pub fn seg_dist(p: Pt, a: Pt, b: Pt) -> f64 {
+    let l2 = (b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y)
+    if l2 < 0.0001 { return p.dist(a) }
+    let t = std.f64.clamp(((p.x - a.x) * (b.x - a.x) + (p.y - a.y) * (b.y - a.y)) / l2, 0.0, 1.0)
+    p.dist(Pt { x: a.x + t * (b.x - a.x), y: a.y + t * (b.y - a.y) })
+}
+
+/// Evens out a freehand stroke while keeping its ends.
+pub fn smooth(pts: Vec<Pt>) -> Vec<Pt> {
+    if pts.len() < 4 { return pts.clone() }
+    let cur = pts.clone()
+    for pass in 0..3u64 {
+        let next: Vec<Pt> = [cur[0]]
+        for i in 1..cur.len() - 1 {
+            next.push(Pt { x: (cur[i - 1].x + cur[i].x * 2.0 + cur[i + 1].x) / 4.0, y: (cur[i - 1].y + cur[i].y * 2.0 + cur[i + 1].y) / 4.0 })
+        }
+        next.push(cur[cur.len() - 1])
+        cur = move next
+    }
+    cur
+}
+
+/// Which of the eight resize handles is within `slop` of the point: 0..=7 clockwise from the top left.
+pub fn handle_at(r: mac.Box4, x: f64, y: f64, slop: f64) -> Option<u64> {
+    for i in 0..8u64 {
+        let h = handle(r, i)
+        if std.f64.abs(h.x - x) <= slop && std.f64.abs(h.y - y) <= slop { return .Some(i) }
+    }
+    .None
+}
+
+pub fn handle(r: mac.Box4, i: u64) -> Pt {
+    let cx = r.x + r.w / 2.0
+    let cy = r.y + r.h / 2.0
+    match i {
+        0 => pt(r.x, r.y)
+        1 => pt(cx, r.y)
+        2 => pt(r.x + r.w, r.y)
+        3 => pt(r.x + r.w, cy)
+        4 => pt(r.x + r.w, r.y + r.h)
+        5 => pt(cx, r.y + r.h)
+        6 => pt(r.x, r.y + r.h)
+        _ => pt(r.x, cy)
+    }
+}
+
+/// `r` with handle `i` dragged to `p`.
+pub fn resize(r: mac.Box4, i: u64, p: Pt) -> mac.Box4 {
+    let x0 = r.x
+    let y0 = r.y
+    let x1 = r.x + r.w
+    let y1 = r.y + r.h
+    if i == 0 || i == 6 || i == 7 { x0 = p.x }
+    if i == 2 || i == 3 || i == 4 { x1 = p.x }
+    if i == 0 || i == 1 || i == 2 { y0 = p.y }
+    if i == 4 || i == 5 || i == 6 { y1 = p.y }
+    span(pt(x0, y0), pt(x1, y1))
+}

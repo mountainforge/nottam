@@ -1,0 +1,106 @@
+/// Small conversions every binding uses: strings, classes, numbers, waiting on completion blocks.
+namespace mac
+
+/// A framework class by name.
+pub fn cls(name: str) -> objc.ObjcClass needs { Mac } {
+    provide { std.mem.Arena } {
+        match Mac.get_class(std.ffi.CStr.from_str(name) ?? c"NSObject") {
+            .Some(k) => k
+            .None => Mac.class_of(Mac.app(Mac.get_class(c"NSApplication") ?? cls("NSObject")))
+        }
+    }
+}
+
+pub fn make(name: str) -> Obj needs { Mac } { Mac.init(Mac.alloc(cls(name))) }
+
+pub fn sel(name: str) -> objc.ObjcSel needs { Mac } {
+    provide { std.mem.Arena } { Mac.sel(std.ffi.CStr.from_str(name) ?? c"init") }
+}
+
+/// An autoreleased `NSString`. Text with an embedded NUL becomes empty.
+pub fn ns(s: str) -> Obj needs { Mac } {
+    provide { std.mem.Arena } {
+        match Mac.str8(cls("NSString"), std.ffi.CStr.from_str(s) ?? c"") {
+            .Some(o) => o
+            .None => make("NSString")
+        }
+    }
+}
+
+pub fn text(o: Option<Obj>) -> str needs { Mac } {
+    match o {
+        .Some(x) => match Mac.utf8(x) { .Some(c) => c.to_str() ?? "", .None => "" }
+        .None => ""
+    }
+}
+
+pub fn num(v: f64) -> Obj needs { Mac } { Mac.num(cls("NSNumber"), v) }
+pub fn int(v: i64) -> Obj needs { Mac } { Mac.int(cls("NSNumber"), v) }
+pub fn yes() -> Obj needs { Mac } { Mac.boolean(cls("NSNumber"), true) }
+pub fn array() -> Obj needs { Mac } { Mac.array(cls("NSMutableArray")) }
+pub fn dict() -> Obj needs { Mac } { Mac.dict(cls("NSMutableDictionary")) }
+pub fn file_url(p: str) -> Obj needs { Mac } { Mac.file_url(cls("NSURL"), ns(p)) }
+pub fn app() -> Obj needs { Mac } { Mac.app(cls("NSApplication")) }
+
+pub fn time(sec: f64) -> Time { Time { value: (sec * 60000.0).to_i64(), scale: 60000, flags: 1 } }
+pub fn Time.seconds(t: Time) -> f64 { if t.scale == 0 { 0.0 } else { t.value.to_f64() / t.scale.to_f64() } }
+
+/// Fixed descriptor for the pipe into the UI loop, so a callback with no captures can reach it.
+pub const NOTE_IN: i32 = 230
+pub const NOTE_OUT: i32 = 231
+
+pub const MENU: i64 = 1
+pub const URL: i64 = 2
+pub const DROP: i64 = 3
+pub const REC_DONE: i64 = 4
+pub const REC_FAIL: i64 = 5
+pub const COLOR: i64 = 6
+pub const CLICK: i64 = 7
+pub const KEY: i64 = 8
+pub const RELEASED: i64 = 9
+pub const EXPORTED: i64 = 10
+pub const REOPEN: i64 = 11
+
+pub fn open_notes() needs { Mac } {
+    let fds: [i32; 2] = [0, 0]
+    let _ = Mac.pipe(mut fds)
+    let _ = Mac.dup2(fds[0], NOTE_IN)
+    let _ = Mac.dup2(fds[1], NOTE_OUT)
+    let _ = Mac.close_fd(fds[0])
+    let _ = Mac.close_fd(fds[1])
+    let _ = Mac.fcntl(NOTE_IN, 4, 4)
+    let _ = Mac.fcntl(NOTE_OUT, 4, 4)
+}
+
+pub fn send(n: Note) needs { Mac } { let _ = Mac.write_note(NOTE_OUT, n, 32) }
+
+pub fn next_note() -> Option<Note> needs { Mac } {
+    let n = Note {}
+    if Mac.read_note(NOTE_IN, mut n, 32) == 32 { .Some(n) } else { .None }
+}
+
+/// A one-shot channel from a completion block back to the caller.
+@derive(Copy) pub struct Wait { rd: i32, wr: i32 }
+
+pub fn Wait.new() -> Wait needs { Mac } {
+    let fds: [i32; 2] = [0, 0]
+    let _ = Mac.pipe(mut fds)
+    Wait { rd: fds[0], wr: fds[1] }
+}
+
+/// The value the block sent, or nothing after `ms`. A late block writes to a closed pipe's
+/// descriptor at worst, so the pipe is only closed once the block has answered.
+pub fn Wait.take(w: Wait, ms: i32) -> i64 needs { Mac } {
+    let p = PollFd { fd: w.rd }
+    if Mac.poll1(mut p, 1, ms) != 1 { return 0 }
+    let n = Note {}
+    let _ = Mac.read_note(w.rd, mut n, 32)
+    let _ = Mac.close_fd(w.rd)
+    let _ = Mac.close_fd(w.wr)
+    n.a
+}
+
+pub fn reply(fd: i32, o: Option<Obj>) needs { Mac } {
+    let kept: i64 = match o { .Some(x) => Mac.retain(x).bits(), .None => 0 }
+    let _ = Mac.write_note(fd, Note { a: kept }, 32)
+}

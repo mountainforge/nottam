@@ -1,0 +1,176 @@
+/// Reading, writing, joining and trimming video.
+namespace mac
+
+@derive(Copy)
+pub struct Movie { pub asset: Obj, gen: Obj, pub dur: f64, pub w: f64, pub h: f64, pub fps: f64, pub audio: bool }
+
+pub fn open_movie(path: str) -> Option<Movie> needs { Mac } {
+    let a = Mac.av_asset(cls("AVURLAsset"), file_url(path), .None)
+    let v = Mac.av_tracks(a, ns("vide"))
+    if Mac.count(v) == 0 { return .None }
+    let t = Mac.at(v, 0)
+    let s = Mac.av_size(t)
+    let g = Mac.av_generator(Mac.alloc(cls("AVAssetImageGenerator")), a)
+    .Some(Movie {
+        asset: Mac.retain(a)
+        gen: g
+        dur: Mac.av_duration(a).seconds()
+        w: s.width
+        h: s.height
+        fps: Mac.av_rate(t).to_f64()
+        audio: Mac.count(Mac.av_tracks(a, ns("soun"))) > 0
+    })
+}
+
+pub fn Movie.free(m: Movie) needs { Mac } { Mac.release(m.gen); Mac.release(m.asset) }
+
+/// The frame shown at `t` seconds. `slack` lets the decoder answer with a nearby frame faster.
+pub fn Movie.frame(m: Movie, t: f64, slack: f64, max_side: f64) -> Option<Pic> needs { Mac } {
+    Mac.av_tol_before(m.gen, time(slack))
+    Mac.av_tol_after(m.gen, time(slack))
+    Mac.av_max_size(m.gen, objc.CgSize.new(max_side, max_side))
+    match Mac.av_frame(m.gen, time(std.f64.clamp(t, 0.0, std.f64.max(0.0, m.dur - 0.01))), .None, .None) {
+        .Some(i) => .Some(Pic.of(i))
+        .None => .None
+    }
+}
+
+@derive(Copy) pub struct Writer { w: Obj, input: Obj, adaptor: Obj, pub pw: f64, pub ph: f64 }
+
+/// Opens an H.264 file. `bits` is the average bit rate.
+pub fn open_writer(path: str, pw: f64, ph: f64, bits: f64) -> Option<Writer> needs { Mac } {
+    let .Some(w) = Mac.aw_new(Mac.alloc(cls("AVAssetWriter")), file_url(path), ns("public.mpeg-4"), .None) else { return .None }
+    let comp = dict()
+    Mac.put(comp, num(bits), ns("AverageBitRate"))
+    let set = dict()
+    Mac.put(set, ns("avc1"), ns("AVVideoCodecKey"))
+    Mac.put(set, num(pw), ns("AVVideoWidthKey"))
+    Mac.put(set, num(ph), ns("AVVideoHeightKey"))
+    Mac.put(set, comp, ns("AVVideoCompressionPropertiesKey"))
+    let input = Mac.aw_input(Mac.alloc(cls("AVAssetWriterInput")), ns("vide"), set)
+    let attrs = dict()
+    Mac.put(attrs, int(0x42475241), ns("PixelFormatType"))
+    Mac.put(attrs, num(pw), ns("Width"))
+    Mac.put(attrs, num(ph), ns("Height"))
+    let ad = Mac.aw_adaptor(Mac.alloc(cls("AVAssetWriterInputPixelBufferAdaptor")), input, attrs)
+    Mac.aw_add(w, input)
+    if !Mac.aw_start(w) { return .None }
+    Mac.aw_session(w, time(0.0))
+    .Some(Writer { w, input, adaptor: ad, pw, ph })
+}
+
+/// Draws one frame straight into a video buffer and appends it at `t` seconds.
+pub fn Writer.frame(o: Writer, t: f64, paint: (Canvas) -> ()) -> bool needs { Mac } {
+    for i in 0..2000u64 {
+        if Mac.aw_ready(o.input) { break }
+        let _ = Mac.usleep(1000)
+    }
+    let .Some(pool) = Mac.aw_pool(o.adaptor) else { return false }
+    let raw: u64 = 0
+    if Mac.pool_buffer(.None, pool, mut raw) != 0 { return false }
+    let .Some(buf) = Obj.from_bits(raw.to_i64()) else { return false }
+    defer Mac.cf_release(buf)
+    let _ = Mac.pb_lock(buf, 0)
+    let done = false
+    if Mac.pb_base(buf) is .Some(base) {
+        if Canvas.over(base, o.pw.to_u64(), o.ph.to_u64(), Mac.pb_row(buf)) is .Some(c) {
+            paint(c)
+            c.free()
+            done = true
+        }
+    }
+    let _ = Mac.pb_unlock(buf, 0)
+    done && Mac.aw_append(o.adaptor, buf, time(t))
+}
+
+pub fn Writer.finish(o: Writer) -> bool needs { Mac, objc.BlockRuntime } {
+    Mac.aw_mark(o.input)
+    let w = Wait.new()
+    let fd = w.wr
+    let b = Mac.done0() { => { let _ = Mac.write_note(fd, Note { a: 1 }, 32) } }
+    Mac.aw_finish(o.w, b)
+    let _ = w.take(60000)
+    objc.block_release(move b)
+    let ok = Mac.status(o.w) == 2
+    Mac.release(o.adaptor)
+    Mac.release(o.input)
+    Mac.release(o.w)
+    ok
+}
+
+/// One piece of a joined movie: `len` seconds of `path` from `from`.
+pub struct Piece { pub path: str, pub from: f64 = 0.0, pub len: f64 = 1000000.0 }
+
+priv fn add_tracks(comp: Obj, pieces: [Piece], kind: str) needs { Mac } {
+    let track: Option<Obj> = .None
+    let at: f64 = 0.0
+    for p in pieces {
+        let a = Mac.av_asset(cls("AVURLAsset"), file_url(p.path), .None)
+        let total = Mac.av_duration(a).seconds()
+        let len = std.f64.min(p.len, total - p.from)
+        if len <= 0.0 { continue }
+        let l = Mac.av_tracks(a, ns(kind))
+        if Mac.count(l) > 0 {
+            if track is .None { track = Mac.comp_track(comp, ns(kind), 0) }
+            if track is .Some(t) {
+                let _ = Mac.comp_insert(t, TimeRange { start: time(p.from), duration: time(len) }, Mac.at(l, 0), time(at), .None)
+            }
+        }
+        at += len
+    }
+}
+
+/// Joins `video` pieces, laying the sound of `audio` under them, into one MP4 without re-encoding.
+pub fn join(video: [Piece], audio: [Piece], path: str) -> bool needs { Mac, objc.BlockRuntime } {
+    let comp = Mac.composition(cls("AVMutableComposition"))
+    add_tracks(comp, video, "vide")
+    add_tracks(comp, audio, "soun")
+    let .Some(x) = Mac.export_session(cls("AVAssetExportSession"), comp, ns("AVAssetExportPresetPassthrough")) else { return false }
+    Mac.sc_out_url(x, file_url(path))
+    Mac.export_type(x, ns("public.mpeg-4"))
+    let w = Wait.new()
+    let fd = w.wr
+    let b = Mac.done0() { => { let _ = Mac.write_note(fd, Note { a: 1 }, 32) } }
+    Mac.export_run(x, b)
+    let _ = w.take(120000)
+    objc.block_release(move b)
+    Mac.status(x) == 3
+}
+
+@derive(Copy) pub struct GifWriter { d: Obj, frame: Obj }
+
+pub fn open_gif(path: str, frames: u64, fps: f64) -> Option<GifWriter> needs { Mac } {
+    let .Some(d) = Mac.dst_url(file_url(path), ns("com.compuserve.gif"), frames, .None) else { return .None }
+    let loops = dict()
+    Mac.put(loops, int(0), ns("LoopCount"))
+    let file = dict()
+    Mac.put(file, loops, ns("{GIF}"))
+    Mac.dst_props(d, .Some(file))
+    let delay = dict()
+    Mac.put(delay, num(1.0 / fps), ns("DelayTime"))
+    Mac.put(delay, num(1.0 / fps), ns("UnclampedDelayTime"))
+    let fr = dict()
+    Mac.put(fr, delay, ns("{GIF}"))
+    .Some(GifWriter { d, frame: Mac.retain(fr) })
+}
+
+pub fn GifWriter.add(g: GifWriter, p: Pic) needs { Mac } { Mac.dst_add(g.d, p.img, .Some(g.frame)) }
+
+pub fn GifWriter.finish(g: GifWriter) -> bool needs { Mac } {
+    let ok = Mac.dst_done(g.d)
+    Mac.cf_release(g.d)
+    Mac.release(g.frame)
+    ok
+}
+
+@derive(Copy, Eq) pub struct Player { p: Obj }
+
+pub fn open_player(path: str) -> Player needs { Mac } { Player { p: Mac.retain(Mac.av_player(cls("AVPlayer"), file_url(path))) } }
+pub fn Player.play(p: Player, t: f64, muted: bool) needs { Mac } {
+    Mac.av_mute(p.p, muted)
+    Mac.av_seek(p.p, time(t), time(0.0), time(0.0))
+    Mac.av_play(p.p)
+}
+pub fn Player.pause(p: Player) needs { Mac } { Mac.av_pause(p.p) }
+pub fn Player.now(p: Player) -> f64 needs { Mac } { Mac.av_now(p.p).seconds() }
+pub fn Player.free(p: Player) needs { Mac } { Mac.av_pause(p.p); Mac.release(p.p) }

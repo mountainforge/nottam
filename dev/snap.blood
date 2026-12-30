@@ -1,0 +1,93 @@
+/// Fills the app with sample captures and saves a picture of each window.
+/// `blood build dev.snap.main -o build/snap && ./build/snap <picture> <folder> [light]`
+namespace dev.snap
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { mac.Mac, objc.BlockSys, objc.DarwinBlockRuntime, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
+        let pool = mac.Mac.pool_push()
+        mac.open_notes()
+        let args = std.os.args()
+        if args.len() < 2 { return 2 }
+        let dir = args[1].clone()
+        let r = ui.app.Runner.open<app.Win, app.Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let a = app.start("$dir/data")
+        let spare = dev.spare.display()
+        a.card_on = spare
+        let .Some(p) = mac.read_pic(args[0]) else { return 3 }
+        a.set.sound = false
+        a.set.light = args.len() > 2 && args[2] == "light"
+        for i in 0..3u64 { let q = p.crop(i.to_f64() * 60.0, 40.0, 900.0, 560.0 + i.to_f64() * 60.0); if q is .Some(x) { a.deliver(x, 2.0) } }
+        a.cards[2].hover = true
+        let it = a.hist.items[0].clone()
+        a.card_on = spare
+        a.pin_item(it)
+        a.pins[0].hover = true
+        a.open_path(args[0])
+        let id = a.editors[0].id
+        a.ed_do(id, .Back(core.Backdrop { on: true, preset: 3 }))
+        a.ed_do(id, .Tool(.Arrow))
+        a.ed_do(id, .Down(120.0, 120.0, 1))
+        a.ed_do(id, .Move(320.0, 240.0, false))
+        a.ed_do(id, .Up(320.0, 240.0))
+        a.act(.Settings)
+        a.act(.History)
+        a.say("Copied")
+        a.count = .Some(app.Count { d: a.card_on, until: 60_000_000_000_000_000, then: .Full })
+        // A made-up recording: a dot crossing the picture, with a click halfway.
+        let film = "$dir/film.mp4"
+        let spots: Vec<core.Spot> = []
+        if mac.open_writer(film, 960.0, 600.0, 6.0e6) is .Some(w) {
+            for i in 0..90u64 {
+                let t = i.to_f64() / 30.0
+                let x = 0.1 + 0.8 * t / 3.0
+                let _ = w.frame(t) { c => { c.image(p, 0.0, 0.0, 960.0, 600.0); c.fill_round(x * 960.0, 290.0, 20.0, 20.0, 10.0, mac.rgb(0xFF0000)) } }
+                spots.push(core.Spot { t, x, y: 0.5, down: i >= 45 && i < 50 })
+            }
+            std.sys.Stdio.eprintln("film written: ${w.finish()}")
+        }
+        let track = "$dir/film.json"
+        std.sys.write_text(track, std.json.encode(spots)) catch { _ => () }
+        let reel = core.Item { id: 9001, kind: .Video, path: film, name: "Film", track }
+        a.open_studio(reel)
+        a.studio_do(.Seek(1.7))
+        let d = spare
+        a.scrolling = .Some(app.Scrolling { d, area: mac.Box4 { x: 300.0, y: 200.0, w: 500.0, h: 300.0 }, scale: d.scale, joiner: core.Stitch.new(10, 10), px_w: 10, px_h: 10 })
+        let shots: [app.Win; 11] = [.Cards, .Pin(a.pins[0].id), .Editor(id), .Settings, .History, .Toast, .Count, .Scroll, .Studio, .Shade(0), .Bar]
+        let gifs = false
+        for turn in 0..400u64 {
+            let ph = mac.primary_height()
+            r.wake_now()
+            dev.spare.settle(mut a, spare)
+            if !r.next(mut a, { s, mut sh => s.windows(ph, mut sh) }, { w, s, mut v => s.draw(w, mut v) }, { mut s, move m, mut c => s.on(move m, mut c) }) { break }
+            if turn > 30 { a.scrolling = .None }
+            a.sync(mut r)
+            dev.spare.settle(mut a, spare)
+            if turn == 25 || turn == 80 {
+                for i in 0..shots.len() {
+                    if !r.is_open(shots[i]) { continue }
+                    let _ = r.with_window(shots[i]) { mut w => if !w.screenshot("$dir/$i.png") { std.sys.Stdio.eprintln("no picture for $i") } }
+                }
+            }
+            // Every settings tab in turn.
+            for n in 0..5u64 {
+                if turn == 100 + n * 6 { a.tab = n; r.invalidate_all() }
+                if turn == 104 + n * 6 { let _ = r.with_window(.Settings) { mut w => if !w.screenshot("$dir/tab-$n.png") { std.sys.Stdio.eprintln("no picture for tab $n") } } }
+            }
+            if turn == 30 { a.ed_do(id, .Tool(.Crop)); a.ed_do(id, .Aspect(2)) }
+            if turn == 26 { for i in 0..shots.len() { std.sys.Fs.rename("$dir/$i.png", "$dir/first-$i.png") catch { _ => () } } }
+            if turn == 82 { a.shade = .None; a.studio_do(.Export) }
+            if turn > 135 && a.job is .None { if gifs { break }; gifs = true; a.make_gif(reel) }
+            // The capture overlay last, with a stand-in for the screen.
+            if turn == 40 {
+                let s = app.Shade { mode: .All, shots: [app.Shot { d, pic: .None }], wins: [], set: true, sel: mac.Box4 { x: 420.0, y: 260.0, w: 520.0, h: 300.0 } }
+                a.shade = .Some(move s)
+                a.upload(.Shade(0), 0, p, false)
+            }
+        }
+        for i in a.hist.items { std.sys.Stdio.eprintln("${i.path} ${i.w} x ${i.h}") }
+        mac.Mac.pool_pop(pool)
+        0
+    }
+}

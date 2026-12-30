@@ -1,0 +1,436 @@
+/// The settings, history and video studio windows.
+namespace app
+
+const TABS: [str; 5] = ["General", "Shortcuts", "Capture", "Overlay", "Recording"]
+const TAB_ICONS: [str; 5] = ["gearshape", "command", "viewfinder", "rectangle.bottomthird.inset.filled", "record.circle"]
+
+priv fn group(mut v: ui.View<Msg>, key: str, name: str, k: Skin, body: (mut ui.View<Msg>) -> ()) {
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        label(mut v, "n", name, 12.0, true, k.dim)
+        v.col("b", ui.Box { w: .Fill, h: .Hug, gap: 12.0, style: v.style(ui.Style { bg: .Some(k.panel), radius: 10.0, border_w: 1.0, border: .Some(k.line), pad: ui.Insets.all(14.0) }) }) { mut v => body(mut v) }
+    }
+}
+
+priv fn flag(mut v: ui.View<Msg>, key: str, name: str, on: bool, s: core.Settings, flip: (mut core.Settings) -> ()) {
+    toggle(mut v, key, name, on, prefs(s) { mut n => flip(mut n) }, skin(s.light))
+}
+
+/// A name on the left and a row of choices on the right.
+priv fn choice(mut v: ui.View<Msg>, key: str, name: str, names: [str], now: u64, s: core.Settings, k: Skin, set: (mut core.Settings, u64) -> ()) {
+    v.row(key, ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+        label(mut v, "n", name, 13.0, false, k.ink)
+        v.row("c", ui.Box { w: .Hug, h: .Hug, gap: 3.0 }) { mut v =>
+            for i in 0..names.len() { chip(mut v, "o$i", "", names[i], i == now, k.ink, k.accent, prefs(s) { mut n => set(mut n, i) }); let t = corner_name(names[i]); if t.len() > 0 { tip(mut v, t) } }
+        }
+    }
+}
+
+/// What the corner arrows stand for; empty for any other choice.
+priv fn corner_name(s: str) -> str { match s { "↙" => "Bottom left", "↘" => "Bottom right", "↖" => "Top left", "↗" => "Top right", _ => "" } }
+
+/// A permission, with a button to grant it while it is missing.
+priv fn access(mut v: ui.View<Msg>, key: str, name: str, why: str, ok: bool, k: Skin, i: u64) {
+    v.row(key, ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+        v.col("n", ui.Box { w: .Fixed { pt: 300.0 }, h: .Hug, gap: 2.0 }) { mut v =>
+            label(mut v, "n", name, 13.0, false, k.ink)
+            label(mut v, "w", why, 11.0, false, k.dim)
+        }
+        if ok { label(mut v, "ok", "Allowed", 12.5, true, hex(0x34C759, 1.0)) } else { push(mut v, "b", "Allow…", false, false, k, Msg.Allow(i)) }
+    }
+}
+
+priv fn index_of(xs: [u64], x: u64) -> u64 {
+    for i in 0..xs.len() { if xs[i] == x { return i } }
+    99
+}
+
+pub fn draw_settings(a: App, mut v: ui.View<Msg>) {
+    let k = skin(a.set.light)
+    let s = a.set
+    let th = theme(a)
+    v.row("root", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(k.bg) }) }) { mut v =>
+        // Holds keyboard focus while a new shortcut is being pressed.
+        v.rect("catch", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 1.0 } })
+        v.on_input { move e =>
+            match e.kind {
+                .Key { key, .. } => if a.catching is .None { ui.Reply<Msg>.Pass } else { ui.Reply<Msg>.Send(Msg.Caught(key, e.mods)) }
+                .Text { .. } => if a.catching is .None { ui.Reply<Msg>.Pass } else { ui.Reply<Msg>.Send(Msg.Caught(.Space, e.mods)) }
+                _ => ui.Reply<Msg>.Pass
+            }
+        }
+        v.col("side", ui.Box { w: .Fixed { pt: 178.0 }, h: .Fill, gap: 4.0, style: v.style(ui.Style { bg: .Some(k.panel) }), pad: ui.Insets { left: 12.0, right: 12.0, top: 52.0 } }) { mut v =>
+            for i in 0..TABS.len() {
+                let on = a.tab == i
+                v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, gap: 9.0, align: .Center, style: v.style(ui.Style { radius: 7.0, bg: .Some(if on { k.accent } else { ui.Color.clear() }), hover_bg: .Some(if on { k.accent } else { k.raised }), pad: ui.Insets.xy(10.0, 0.0) }) }) { mut v =>
+                    let c = if on { hex(WHITE, 1.0) } else { k.ink }
+                    v.icon("i", TAB_ICONS[i], ui.Size { w: 17.0, h: 17.0 }, ui.IconSpec { pt_size: 13.5, tint: .Color { color: c } })
+                    label(mut v, "t", TABS[i], 13.0, on, c)
+                }
+                v.on_click(Msg.Tab(i))
+            }
+        }
+        v.scroll("page", ui.Box { w: .Fill, h: .Fill, gap: 18.0, pad: ui.Insets { left: 24.0, right: 24.0, top: 24.0, bottom: 24.0 } }) { mut v =>
+            match a.tab {
+                1 => {
+                    group(mut v, "keys", "Click a shortcut, then press the new keys. Escape clears it.", k) { mut v =>
+                        for i in 0..core.BOUND.len() {
+                            v.row_ix(i, ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                                label(mut v, "n", core.BOUND_NAMES[i], 13.0, false, k.ink)
+                                let wait = a.catching == .Some(i)
+                                let shown = if wait { "Press keys…" } else if i < s.keys.len() && s.keys[i].code != 255 { s.keys[i].show() } else { "None" }
+                                chip(mut v, "k", "", shown, wait, k.ink, k.accent, Msg.Catch(i))
+                            }
+                        }
+                    }
+                }
+                2 => {
+                    group(mut v, "sel", "Selecting an area", k) { mut v =>
+                        flag(mut v, "fr", "Freeze the screen while selecting", s.freeze, s) { mut n => n.freeze = !n.freeze }
+                        flag(mut v, "cr", "Show crosshair", s.crosshair, s) { mut n => n.crosshair = !n.crosshair }
+                        flag(mut v, "mg", "Show magnifier", s.magnifier, s) { mut n => n.magnifier = !n.magnifier }
+                        flag(mut v, "cu", "Include the pointer", s.cursor, s) { mut n => n.cursor = !n.cursor }
+                        flag(mut v, "ic", "Leave out desktop icons", s.hide_icons, s) { mut n => n.hide_icons = !n.hide_icons }
+                    }
+                    group(mut v, "win", "Window captures", k) { mut v =>
+                        choice(mut v, "bk", "Background", ["None", "Desktop", "My look"], s.window_back, s, k) { mut n, i => n.window_back = i }
+                        flag(mut v, "sh", "Window shadow", s.window_shadow, s) { mut n => n.window_shadow = !n.window_shadow }
+                    }
+                    let secs: [u64; 4] = [3, 5, 10, 15]
+                    group(mut v, "misc", "Timer and text", k) { mut v =>
+                        choice(mut v, "tm", "Self-timer", ["3s", "5s", "10s", "15s"], index_of(secs, s.timer), s, k) { mut n, i => n.timer = secs[i] }
+                        flag(mut v, "ol", "Join captured text into one line", s.one_line, s) { mut n => n.one_line = !n.one_line }
+                        flag(mut v, "qr", "Read QR codes and barcodes", s.codes, s) { mut n => n.codes = !n.codes }
+                    }
+                }
+                3 => {
+                    group(mut v, "after", "After a capture", k) { mut v =>
+                        flag(mut v, "a", "Show the corner card", s.show_card, s) { mut n => n.show_card = !n.show_card }
+                        flag(mut v, "b", "Copy to the clipboard", s.auto_copy, s) { mut n => n.auto_copy = !n.auto_copy }
+                        flag(mut v, "c", "Save to the folder", s.auto_save, s) { mut n => n.auto_save = !n.auto_save }
+                        flag(mut v, "d", "Open the editor", s.auto_edit, s) { mut n => n.auto_edit = !n.auto_edit }
+                        flag(mut v, "e", "Pin to the screen", s.auto_pin, s) { mut n => n.auto_pin = !n.auto_pin }
+                    }
+                    let corners: [core.Corner; 4] = [.BottomLeft, .BottomRight, .TopLeft, .TopRight]
+                    let secs: [u64; 4] = [0, 5, 15, 30]
+                    group(mut v, "card", "Corner card", k) { mut v =>
+                        let at: u64 = match s.corner { .BottomLeft => 0, .BottomRight => 1, .TopLeft => 2, .TopRight => 3 }
+                        choice(mut v, "co", "Position", ["↙", "↘", "↖", "↗"], at, s, k) { mut n, i => n.corner = corners[i] }
+                        choice(mut v, "cl", "Close by itself", ["Never", "5s", "15s", "30s"], index_of(secs, s.card_close), s, k) { mut n, i => n.card_close = secs[i] }
+                        dial(mut v, "sz", "Size", whole(s.card_size), s.card_size, 150.0, 320.0, 420.0, k) { x => prefs(s) { mut n => n.card_size = std.f64.round(x) } }
+                    }
+                }
+                4 => {
+                    group(mut v, "rec", "Recording", k) { mut v =>
+                        choice(mut v, "g", "Record as", ["Video", "GIF"], if s.gif { 1 } else { 0 }, s, k) { mut n, i => n.gif = i == 1 }
+                        flag(mut v, "m", "Record the microphone", s.mic, s) { mut n => n.mic = !n.mic }
+                        flag(mut v, "a", "Record system audio", s.audio, s) { mut n => n.audio = !n.audio }
+                        flag(mut v, "p", "Show the pointer", s.rec_cursor, s) { mut n => n.rec_cursor = !n.rec_cursor }
+                        flag(mut v, "s", "Open in the video studio when finished", s.studio, s) { mut n => n.studio = !n.studio }
+                    }
+                    group(mut v, "vid", "Video", k) { mut v =>
+                        let fps: [u64; 4] = [24, 30, 50, 60]
+                        choice(mut v, "f", "Frames per second", ["24", "30", "50", "60"], index_of(fps, s.fps), s, k) { mut n, i => n.fps = fps[i] }
+                        choice(mut v, "r", "Resolution", ["1x", "Retina"], if s.rec_scale > 1.5 { 1 } else { 0 }, s, k) { mut n, i => n.rec_scale = if i == 0 { 1.0 } else { 2.0 } }
+                        flag(mut v, "cd", "Count down before recording", s.countdown, s) { mut n => n.countdown = !n.countdown }
+                        flag(mut v, "ti", "Show the time in the menu bar", s.show_time, s) { mut n => n.show_time = !n.show_time }
+                    }
+                    group(mut v, "gif", "GIF", k) { mut v =>
+                        let fps: [u64; 3] = [10, 15, 25]
+                        let ws: [f64; 3] = [480.0, 800.0, 1200.0]
+                        choice(mut v, "f", "Frames per second", ["10", "15", "25"], index_of(fps, s.gif_fps), s, k) { mut n, i => n.gif_fps = fps[i] }
+                        choice(mut v, "w", "Width", ["480", "800", "1200"], if s.gif_width < 600.0 { 0 } else if s.gif_width < 1000.0 { 1 } else { 2 }, s, k) { mut n, i => n.gif_width = ws[i] }
+                    }
+                    group(mut v, "cl", "Clicks and keys", k) { mut v =>
+                        flag(mut v, "c", "Highlight clicks", s.clicks, s) { mut n => n.clicks = !n.clicks }
+                        choice(mut v, "cs", "Style", ["Ring", "Filled"], if s.click_fill { 1 } else { 0 }, s, k) { mut n, i => n.click_fill = i == 1 }
+                        choice(mut v, "cz", "Size", ["S", "M", "L"], if s.click_size < 40.0 { 0 } else if s.click_size < 56.0 { 1 } else { 2 }, s, k) { mut n, i => n.click_size = [32.0f64, 44.0f64, 64.0f64][i] }
+                        choice(mut v, "cc", "Color", ["Yellow", "Red", "Blue", "White"], if s.click_color.b > 0.9 && s.click_color.r > 0.9 { 3 } else if s.click_color.b > 0.9 { 2 } else if s.click_color.g < 0.5 { 1 } else { 0 }, s, k) { mut n, i => n.click_color = mac.rgb([0xFFCC00u32, 0xFF3B30u32, 0x0A84FFu32, 0xFFFFFFu32][i]) }
+                        flag(mut v, "k", "Show keystrokes", s.show_keys, s) { mut n => n.show_keys = !n.show_keys }
+                        choice(mut v, "ka", "Which keys", ["Shortcuts", "All"], if s.keys_all { 1 } else { 0 }, s, k) { mut n, i => n.keys_all = i == 1 }
+                        choice(mut v, "kz", "Key size", ["S", "M", "L"], if s.keys_size < 24.0 { 0 } else if s.keys_size < 36.0 { 1 } else { 2 }, s, k) { mut n, i => n.keys_size = [20.0f64, 28.0f64, 42.0f64][i] }
+                        choice(mut v, "kp", "Key position", ["Bottom", "Top"], if s.keys_top { 1 } else { 0 }, s, k) { mut n, i => n.keys_top = i == 1 }
+                    }
+                    let corners: [core.Corner; 4] = [.BottomLeft, .BottomRight, .TopLeft, .TopRight]
+                    group(mut v, "cam", "Camera", k) { mut v =>
+                        flag(mut v, "c", "Show the camera", s.camera, s) { mut n => n.camera = !n.camera }
+                        let at: u64 = match s.cam_corner { .BottomLeft => 0, .BottomRight => 1, .TopLeft => 2, .TopRight => 3 }
+                        choice(mut v, "co", "Position", ["↙", "↘", "↖", "↗"], at, s, k) { mut n, i => n.cam_corner = corners[i] }
+                        choice(mut v, "sh", "Shape", ["Circle", "Rounded"], if s.cam_round { 0 } else { 1 }, s, k) { mut n, i => n.cam_round = i == 0 }
+                        dial(mut v, "sz", "Size", whole(s.cam_size), s.cam_size, 100.0, 480.0, 420.0, k) { x => prefs(s) { mut n => n.cam_size = std.f64.round(x) } }
+                    }
+                }
+                _ => {
+                    group(mut v, "save", "Saving", k) { mut v =>
+                        v.row("fo", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+                            label(mut v, "n", s.folder, 13.0, false, k.ink)
+                            push(mut v, "b", "Change…", false, false, k, Msg.Folder)
+                        }
+                        let f: [mac.Format; 4] = [.Png, .Jpeg, .Heic, .Tiff]
+                        choice(mut v, "fm", "Format", ["PNG", "JPEG", "HEIC", "TIFF"], match s.format { .Png => 0, .Jpeg => 1, .Heic => 2, .Tiff => 3 }, s, k) { mut n, i => n.format = f[i] }
+                        if s.format == .Jpeg || s.format == .Heic { dial(mut v, "q", "Quality", "${whole(s.quality * 100.0)}%", s.quality, 0.3, 1.0, 420.0, k) { x => prefs(s) { mut n => n.quality = x } } }
+                        flag(mut v, "hf", "Scale Retina captures to 1x", s.half, s) { mut n => n.half = !n.half }
+                    }
+                    group(mut v, "ok", "Permissions", k) { mut v =>
+                        access(mut v, "s", "Screen recording", "Needed for every capture. Reopen Nottam afterwards.", a.can_see, k, 0)
+                        access(mut v, "a", "Accessibility", "Only for auto-scroll and showing keystrokes.", a.can_control, k, 1)
+                    }
+                    let days: [u64; 5] = [1, 3, 10, 30, 0]
+                    group(mut v, "app", "App", k) { mut v =>
+                        flag(mut v, "lo", "Start at login", s.login, s) { mut n => n.login = !n.login }
+                        flag(mut v, "so", "Play a sound", s.sound, s) { mut n => n.sound = !n.sound }
+                        flag(mut v, "li", "Light appearance", s.light, s) { mut n => n.light = !n.light }
+                        choice(mut v, "hi", "Delete captures after", ["1 day", "3 days", "10 days", "30 days", "Never"], index_of(days, s.max_age), s, k) { mut n, i => n.max_age = days[i] }
+                        label(mut v, "hn", "Removes old pictures and videos from the history. Files you saved elsewhere stay.", 11.0, false, k.dim)
+                    }
+                }
+            }
+        }
+    }
+    v.key(.Char { ch: 119 }, CMD, Msg.CloseSettings)
+}
+
+// ---- History
+
+pub fn draw_history(a: App, w: f64, mut v: ui.View<Msg>) {
+    let k = skin(a.set.light)
+    let th = theme(a)
+    let items = a.shown_items()
+    v.col("root", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(k.bg) }) }) { mut v =>
+        v.row("top", ui.Box { w: .Fill, h: .Fixed { pt: 52.0 }, gap: 4.0, align: .Center, style: v.style(ui.Style { bg: .Some(k.panel) }), pad: ui.Insets { left: 84.0, right: 14.0 } }) { mut v =>
+            for i in 0..4u64 { chip(mut v, "f$i", "", ["All", "Pictures", "Videos", "GIFs"][i], a.filter == i, k.ink, k.accent, Msg.Hist(.Filter(i))) }
+            v.spacer("s", .Fill, .Fixed { pt: 1.0 })
+            if items.len() > 0 { chip(mut v, "c", "", "Delete all", false, k.ink, k.accent, Msg.Hist(.Clear)) }
+            icon(mut v, "prefs", "gearshape", "Settings", false, k.ink, k.accent, Msg.Do(.Settings))
+        }
+        if items.len() == 0 {
+            v.col("none", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => ui.kit.empty_state(mut v, "e", "photo.on.rectangle.angled", "No captures yet", "Pictures, videos and GIFs you capture appear here.", "", th, .None) }
+            return
+        }
+        let per = std.num.max(1u64, ((w - 32.0) / 212.0).to_u64())
+        v.scroll("grid", ui.Box { w: .Fill, h: .Fill, gap: 14.0, pad: ui.Insets.all(16.0) }) { mut v =>
+            for r in 0..(items.len() + per - 1) / per {
+                v.row_ix(r, ui.Box { w: .Hug, h: .Hug, gap: 12.0 }) { mut v =>
+                    for i in r * per..std.num.min(items.len(), r * per + per) { tile(a, items[i], k, mut v) }
+                }
+            }
+        }
+    }
+    v.key(.Char { ch: 119 }, CMD, Msg.Hist(.Close))
+}
+
+priv fn tile(a: App, it: core.Item, k: Skin, mut v: ui.View<Msg>) {
+    let id = it.id
+    v.col_ix(id, ui.Box { w: .Fixed { pt: 200.0 }, h: .Hug, gap: 6.0, style: v.style(ui.Style { bg: .Some(k.panel), radius: 10.0, border_w: 1.0, border: .Some(k.line), pad: ui.Insets.all(8.0) }) }) { mut v =>
+        let ratio = if it.h > 0.0 { it.w / it.h } else { 1.6 }
+        let iw = std.f64.min(184.0, 112.0 * ratio)
+        v.col("ph", ui.Box { w: .Fixed { pt: 184.0 }, h: .Fixed { pt: 112.0 }, align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(k.raised), radius: 6.0, clip_children: true }) }) { mut v =>
+            let t = a.tex(.History, id)
+            if !t.is_none() { v.image("p", ui.Size { w: iw.to_f32(), h: (iw / ratio).to_f32() }, t) }
+        }
+        v.on_click(Msg.Hist(.Edit(id)))
+        label(mut v, "n", if it.name.len() > 34 { it.name[0..34].clone() } else { it.name.clone() }, 10.5, false, k.dim)
+        v.row("b", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween }) { mut v =>
+            icon(mut v, "s", "rectangle.bottomthird.inset.filled", "Show as a card", false, k.ink, k.accent, Msg.Hist(.Show(id)))
+            icon(mut v, "c", "doc.on.doc", "Copy", false, k.ink, k.accent, Msg.Hist(.Copy(id)))
+            icon(mut v, "p", "pin", "Pin to the screen", false, k.ink, k.accent, Msg.Hist(.Pin(id)))
+            icon(mut v, "f", "folder", "Show in Finder", false, k.ink, k.accent, Msg.Hist(.Reveal(id)))
+            icon(mut v, "d", "trash", "Delete", false, k.ink, k.accent, Msg.Hist(.Delete(id)))
+        }
+    }
+}
+
+// ---- Studio
+
+pub fn look(l: Look, change: (mut Look) -> ()) -> Msg { let n = l.clone(); change(mut n); Msg.Studio(.Look(move n)) }
+
+pub fn draw_studio_window(a: App, mut v: ui.View<Msg>) {
+    let .Some(s) = a.studio else { return }
+    let k = skin(a.set.light)
+    let light = a.set.light
+    let th = theme(a)
+    let l = s.look
+    let (w, h) = studio_fit(s)
+    v.row("root", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(k.bg) }) }) { mut v =>
+        v.col("main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.col("view", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets { top: 28.0 } }) { mut v =>
+                let t = a.tex(.Studio, 0)
+                if !t.is_none() { v.image("p", ui.Size { w: w.to_f32(), h: h.to_f32() }, t) }
+            }
+            timeline(s, k, mut v)
+        }
+        v.col("side", ui.Box { w: .Fixed { pt: 268.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(k.panel) }) }) { mut v =>
+            v.col("pages", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 16.0, right: 16.0, top: 34.0, bottom: 4.0 } }) { mut v => segments(mut v, "p", ["Zoom", "Pointer", "Background"], s.page, 236.0, k) { i => Msg.Studio(.Page(i)) } }
+            v.scroll("panel", ui.Box { w: .Fill, h: .Fill, gap: 14.0, pad: ui.Insets.all(16.0) }) { mut v =>
+                if s.page == 0 { zoom_page(a, s, k, mut v) } else if s.page == 1 {
+                    if s.spots.len() > 0 {
+                        segments(mut v, "pt", ["Arrow", "Dot", "Hidden"], l.pointer, 236.0, k) { i => look(l) { mut n => n.pointer = i } }
+                        dial(mut v, "cs", "Size", "${whole(l.cursor * 100.0)}%", l.cursor, 0.6, 4.0, PANEL, k) { x => look(l) { mut n => n.cursor = x } }
+                        dial(mut v, "sm", "Smoothing", "${whole(l.smooth * 100.0)}%", l.smooth, 0.0, 1.0, PANEL, k) { x => look(l) { mut n => n.smooth = x } }
+                        toggle(mut v, "ri", "Click ripples", l.ripple, look(l) { mut n => n.ripple = !n.ripple }, k)
+                    } else { label(mut v, "no", "This video has no pointer to restyle. Turn on “Edit in the video studio afterwards” when you record.", 12.0, false, k.dim) }
+                } else { backdrop(mut v, l.back, k, light, 0) }
+            }
+            v.col("out", ui.Box { w: .Fill, h: .Hug, gap: 10.0, pad: ui.Insets.all(16.0) }) { mut v =>
+                ui.kit.divider_h(mut v, "d3", th)
+                let sizes: [f64; 3] = [1280.0, 1920.0, 3840.0]
+                let now: u64 = 0
+                for i in 0..3u64 { if sizes[i] == l.max { now = i } }
+                segments(mut v, "mx", ["720p", "1080p", "4K"], now, 236.0, k) { i => look(l) { mut n => n.max = sizes[i] } }
+                segments(mut v, "fp", ["30 fps", "60 fps"], if l.fps == 60 { 1 } else { 0 }, 236.0, k) { i => look(l) { mut n => n.fps = if i == 1 { 60 } else { 30 } } }
+                push(mut v, "ex", if a.job is .Some(_) { "Exporting…" } else { "Export video" }, true, true, k, Msg.Studio(.Export))
+            }
+        }
+    }
+    v.key(.Space, NONE, Msg.Studio(.Play))
+    v.key(.Backspace, NONE, Msg.Studio(.DropZoom))
+    v.key(.Delete, NONE, Msg.Studio(.DropZoom))
+    v.key(.Escape, NONE, Msg.Studio(.PickZoom(1000000)))
+    v.key(.Char { ch: 122 }, NONE, Msg.Studio(.AddZoom))
+    v.key(.Char { ch: 122 }, CMD, Msg.Studio(.Undo))
+    v.key(.Char { ch: 122 }, CMD_SHIFT, Msg.Studio(.Redo))
+    v.key(.Char { ch: 90 }, CMD_SHIFT, Msg.Studio(.Redo))
+    v.key(.Left, NONE, Msg.Studio(.Seek(s.t - 1.0 / 30.0)))
+    v.key(.Right, NONE, Msg.Studio(.Seek(s.t + 1.0 / 30.0)))
+    v.key(.Char { ch: 119 }, CMD, Msg.Studio(.Close))
+}
+
+/// The chosen zoom's own controls, or those for all of them.
+priv fn zoom_page(a: App, s: Studio, k: Skin, mut v: ui.View<Msg>) {
+    let l = s.look
+    if s.pick is .Some(i) { if i < l.zooms.len() {
+        let z = l.zooms[i]
+        v.row("head", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+            label(mut v, "n", "Zoom ${i + 1}", 13.0, true, k.ink)
+            v.spacer("s", .Fill, .Fixed { pt: 1.0 })
+            icon(mut v, "del", "trash", "Delete this zoom (⌫)", false, k.ink, k.accent, Msg.Studio(.DropZoom))
+            icon(mut v, "ok", "xmark", "Back to all zooms (Esc)", false, k.ink, k.accent, Msg.Studio(.PickZoom(1000000)))
+        }
+        dial(mut v, "lv", "Level", "${tenths(z.scale)}×", z.scale, 1.2, 4.0, PANEL, k) { x => Msg.Studio(.Level(x)) }
+        if s.spots.len() > 0 { segments(mut v, "fo", ["Follow pointer", "Fixed spot"], if z.follow { 0 } else { 1 }, 236.0, k) { n => Msg.Studio(.Follow(n == 0)) } }
+        // The whole frame, with the part this zoom shows. Dragging aims it.
+        let f = std.f64.min(236.0 / s.movie.w, 170.0 / s.movie.h)
+        let w = s.movie.w * f
+        let h = s.movie.h * f
+        v.stack("aim", ui.Box { w: .Fixed { pt: w.to_f32() }, h: .Fixed { pt: h.to_f32() }, style: v.style(ui.Style { bg: .Some(k.raised), radius: 6.0, clip_children: true }) }) { mut v =>
+            let t = a.tex(.Studio, 1)
+            if !t.is_none() { v.image("p", ui.Size { w: w.to_f32(), h: h.to_f32() }, t) }
+            let c = if z.follow && s.spots.len() > 0 { let p = core.cursor(s.spots, settled(z), 0.5); core.pt(p.x, p.y) } else { core.pt(z.x, z.y) }
+            let half = 0.5 / z.scale
+            let box = mac.Box4 { x: (std.f64.clamp(c.x, half, 1.0 - half) - half) * w, y: (std.f64.clamp(c.y, half, 1.0 - half) - half) * h, w: w / z.scale, h: h / z.scale }
+            let dim = ui.Style { bg: .Some(hex(0x000000, 0.5)) }
+            block(mut v, "d0", mac.Box4 { x: 0.0, y: 0.0, w, h: box.y }, dim)
+            block(mut v, "d1", mac.Box4 { x: 0.0, y: box.y + box.h, w, h: h - box.y - box.h }, dim)
+            block(mut v, "d2", mac.Box4 { x: 0.0, y: box.y, w: box.x, h: box.h }, dim)
+            block(mut v, "d3", mac.Box4 { x: box.x + box.w, y: box.y, w: w - box.x - box.w, h: box.h }, dim)
+            block(mut v, "edge", box, ui.Style { border_w: 2.0, border: .Some(hex(VIOLET, 1.0)), radius: 4.0 })
+            v.rect("d", ui.Box { w: .Fill, h: .Fill })
+            v.on_drag { d => .Some(Msg.Studio(.Aim(d.ratio_x().to_f64(), d.ratio_y().to_f64()))) }
+        }
+        label(mut v, "why", if z.follow && s.spots.len() > 0 { "Follows the pointer. Drag the picture to hold one spot." } else { "Drag the picture to choose the spot." }, 11.0, false, k.dim)
+        return
+    } }
+    toggle(mut v, "az", "Zooms", l.auto_zoom, look(l) { mut n => n.auto_zoom = !n.auto_zoom }, k)
+    dial(mut v, "zs", "Level for all", "${tenths(l.scale)}×", l.scale, 1.2, 4.0, PANEL, k) { x => look(l) { mut n => n.scale = x } }
+    toggle(mut v, "mo", "Motion blur", l.motion, look(l) { mut n => n.motion = !n.motion }, k)
+    if s.spots.len() > 0 { push(mut v, "auto", "Zoom on every click", false, true, k, Msg.Studio(.AutoZooms)) }
+    label(mut v, "how", "Click the zoom track to add one. Drag a zoom to move it, or its ends to change its length.", 11.0, false, k.dim)
+}
+
+const VIOLET: u32 = 0x8B5CF6
+
+/// One decimal place as text.
+priv fn tenths(x: f64) -> str { let n = std.f64.round(x * 10.0).to_u64(); "${n / 10}.${n % 10}" }
+
+const CLIP_Y: f64 = 16.0
+const CLIP_H: f64 = 36.0
+const ZOOM_Y: f64 = 60.0
+const ZOOM_H: f64 = 32.0
+
+priv fn timeline(s: Studio, k: Skin, mut v: ui.View<Msg>) {
+    let len = s.w - 268.0 - 40.0
+    let dur = std.f64.max(0.1, s.movie.dur)
+    let px = s.per_second()
+    v.col("tl", ui.Box { w: .Fill, h: .Fixed { pt: 160.0 }, gap: 8.0, style: v.style(ui.Style { bg: .Some(k.panel) }), pad: ui.Insets.xy(20.0, 10.0) }) { mut v =>
+        v.row("ctl", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            icon(mut v, "play", if s.playing { "pause.fill" } else { "play.fill" }, if s.playing { "Pause (Space)" } else { "Play (Space)" }, false, k.ink, k.accent, Msg.Studio(.Play))
+            label(mut v, "t", "${clock(s.t.to_u64())} / ${clock(dur.to_u64())}", 12.0, true, k.dim)
+            v.spacer("s", .Fill, .Fixed { pt: 1.0 })
+            icon(mut v, "undo", "arrow.uturn.backward", "Undo zoom change (⌘Z)", false, if s.undo.len() > 0 { k.ink } else { k.dim.with_alpha(0.4) }, k.accent, Msg.Studio(.Undo))
+            icon(mut v, "redo", "arrow.uturn.forward", "Redo zoom change (⇧⌘Z)", false, if s.redo.len() > 0 { k.ink } else { k.dim.with_alpha(0.4) }, k.accent, Msg.Studio(.Redo))
+            icon(mut v, "add", "plus.magnifyingglass", "Add a zoom at the playhead (Z)", false, k.ink, k.accent, Msg.Studio(.AddZoom))
+        }
+        v.stack("tracks", ui.Box { w: .Fixed { pt: len.to_f32() }, h: .Fixed { pt: (ZOOM_Y + ZOOM_H).to_f32() } }) { mut v =>
+            // Seconds, spaced so the numbers never crowd.
+            let step: f64 = 1.0
+            for n in [1.0f64, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0] { step = n; if n * px >= 56.0 { break } }
+            let i: u64 = 0
+            while i.to_f64() * step < dur && i < 60 {
+                let x = i.to_f64() * step * px
+                block(mut v, "k$i", mac.Box4 { x, y: 4.0, w: 1.0, h: 8.0 }, ui.Style { bg: .Some(k.ink.with_alpha(0.25)) })
+                if x + 34.0 < len { at(mut v, "n$i", x + 4.0, 0.0) { mut v => label(mut v, "t", clock((i.to_f64() * step).to_u64()), 9.5, false, k.dim) } }
+                i += 1
+            }
+            block(mut v, "clip", mac.Box4 { x: 0.0, y: CLIP_Y, w: len, h: CLIP_H }, ui.Style { bg: .Some(k.raised), radius: 8.0 })
+            block(mut v, "kept", mac.Box4 { x: s.look.from * px, y: CLIP_Y, w: (std.f64.min(s.look.to, dur) - s.look.from) * px, h: CLIP_H }, ui.Style { bg: .Some(k.accent.with_alpha(0.45)), radius: 8.0 })
+            let hits = core.clicks(s.spots)
+            for n in 0..std.num.min(hits.len(), 200u64) { block(mut v, "c$n", mac.Box4 { x: hits[n] * px - 2.0, y: CLIP_Y + CLIP_H - 9.0, w: 4.0, h: 4.0 }, ui.Style { bg: .Some(hex(WHITE, 0.75)), radius: 2.0 }) }
+            // The ruler and the clip both move the playhead.
+            at(mut v, "seek", 0.0, 0.0) { mut v =>
+                v.rect("r", ui.Box { w: .Fixed { pt: len.to_f32() }, h: .Fixed { pt: (CLIP_Y + CLIP_H).to_f32() }, style: v.style(ui.Style { bg: .Some(hex(WHITE, 0.001)) }) })
+                v.on_drag { d => .Some(Msg.Studio(.Seek((d.x - d.rect.x).to_f64() / px))) }
+                v.on_click(Msg.Nothing)
+            }
+            trim(mut v, "from", s.look.from * px, 0.0, px, k) { t => Msg.Studio(.From(t)) }
+            trim(mut v, "to", std.f64.min(s.look.to, dur) * px - 10.0, 10.0, px, k) { t => Msg.Studio(.To(t)) }
+
+            block(mut v, "lane", mac.Box4 { x: 0.0, y: ZOOM_Y, w: len, h: ZOOM_H }, ui.Style { bg: .Some(k.raised), radius: 8.0 })
+            let dull: f32 = if s.look.auto_zoom { 1.0 } else { 0.35 }
+            for n in 0..s.look.zooms.len() { zoom_block(s.look.zooms[n], n, s.pick == .Some(n), px, dull, mut v) }
+            // Where a click would add one.
+            if s.grab is .None { if s.over is .Some(t) { if core.zoom_gap(s.look.zooms, t, dur) is .Some((_, hi)) { if s.zoom_at(t) is .None {
+                let w = std.f64.min(hi - t, 2.0) * px
+                at(mut v, "ghost", t * px, ZOOM_Y + 2.0) { mut v =>
+                    v.row("g", ui.Box { w: .Fixed { pt: std.f64.max(20.0, w).to_f32() }, h: .Fixed { pt: (ZOOM_H - 4.0).to_f32() }, align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(hex(VIOLET, 0.25)), border_w: 1.0, border: .Some(hex(VIOLET, 0.8)), radius: 7.0, clip_children: true }) }) { mut v => v.icon("i", "plus", ui.Size { w: 14.0, h: 14.0 }, ui.IconSpec { pt_size: 11.0, tint: .Color { color: k.ink } }) }
+                }
+            } } } }
+            if s.look.zooms.len() == 0 && s.over is .None { at(mut v, "hint", len / 2.0 - 74.0, ZOOM_Y + 8.0) { mut v => label(mut v, "t", "Click here to add a zoom", 12.0, false, k.dim) } }
+            at(mut v, "touch", 0.0, ZOOM_Y) { mut v =>
+                v.rect("r", ui.Box { w: .Fixed { pt: len.to_f32() }, h: .Fixed { pt: ZOOM_H.to_f32() }, style: v.style(ui.Style { bg: .Some(hex(WHITE, 0.001)) }) })
+                v.on_drag { d =>
+                    let t = std.f64.clamp((d.x - d.rect.x).to_f64() / px, 0.0, dur)
+                    match d.kind { .Start => .Some(Msg.Studio(.ZoomDown(t))), .Move => .Some(Msg.Studio(.ZoomMove(t))), _ => .Some(Msg.Studio(.ZoomUp)) }
+                }
+                let busy = s.grab is .Some(_)
+                v.on_input_masked(ui.InputMask.of(.Move).with(.Leave)) { move e =>
+                    if busy { return ui.Reply<Msg>.Pass }
+                    match e.kind { .Move => ui.Reply<Msg>.Send(Msg.Studio(.Over(std.f64.max(0.0, e.x.to_f64() / px)))), .Leave => ui.Reply<Msg>.Send(Msg.Studio(.Over(-1.0))), _ => ui.Reply<Msg>.Pass }
+                }
+            }
+            block(mut v, "head", mac.Box4 { x: s.t * px - 1.0, y: 6.0, w: 2.0, h: ZOOM_Y + ZOOM_H - 6.0 }, ui.Style { bg: .Some(hex(RED, 1.0)), radius: 1.0 })
+            block(mut v, "knob", mac.Box4 { x: s.t * px - 5.0, y: 2.0, w: 10.0, h: 10.0 }, ui.Style { bg: .Some(hex(RED, 1.0)), radius: 5.0 })
+        }
+    }
+}
+
+/// A zoom on its track: its level, and a grip at each end.
+priv fn zoom_block(z: core.Zoom, n: u64, on: bool, px: f64, dull: f32, mut v: ui.View<Msg>) {
+    let w = std.f64.max(8.0, (z.to - z.from) * px)
+    let white = hex(WHITE, 0.95 * dull)
+    at(mut v, "z$n", z.from * px, ZOOM_Y + 1.0) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(hex(VIOLET, (if on { 1.0 } else { 0.72 }) * dull)), radius: 7.0, border_w: if on { 2.0 } else { 0.0 }, border: .Some(white), clip_children: true })
+        v.row("b", ui.Box { w: .Fixed { pt: w.to_f32() }, h: .Fixed { pt: (ZOOM_H - 2.0).to_f32() }, align: .Center, justify: .SpaceBetween, style: st, pad: ui.Insets.xy(5.0, 0.0) }) { mut v =>
+            let grip = v.style(ui.Style { bg: .Some(hex(WHITE, 0.7 * dull)), radius: 1.5 })
+            if w > 22.0 { v.rect("l", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 14.0 }, style: grip }) }
+            if w > 62.0 { label(mut v, "t", "${tenths(z.scale)}×", 11.0, true, white) }
+            if w > 22.0 { v.rect("r", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 14.0 }, style: grip }) }
+        }
+    }
+}
+
+/// A trim handle. `edge` is how far its cutting edge is from its left side; the timeline starts 20 points in.
+priv fn trim(mut v: ui.View<Msg>, key: str, x: f64, edge: f64, px: f64, k: Skin, send: f64 -> Msg) {
+    at(mut v, key, std.f64.max(0.0, x), CLIP_Y) { mut v =>
+        v.rect("g", ui.Box { w: .Fixed { pt: 10.0 }, h: .Fixed { pt: CLIP_H.to_f32() }, style: v.style(ui.Style { bg: .Some(k.accent), radius: 4.0 }) })
+        v.on_drag { d => .Some(send(((d.rect.x + d.dx).to_f64() - 20.0 + edge) / px)) }
+    }
+}

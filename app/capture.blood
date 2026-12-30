@@ -1,0 +1,448 @@
+/// Starting captures and running the selection overlay.
+namespace app
+
+/// Asks for Screen Recording access when it is missing. macOS shows its own prompt once.
+pub fn App.may_capture(mut a: App) -> bool needs { mac.Mac } {
+    if mac.Mac.screen_access() { return true }
+    let _ = mac.Mac.ask_screen_access()
+    a.say("Allow Nottam under Screen & System Audio Recording, then reopen it")
+    mac.open_link("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+    false
+}
+
+priv fn own_windows() -> Vec<i64> needs { mac.Mac } { mac.numbers(["nottam-ui"]) }
+
+pub fn App.act(mut a: App, k: core.Action) needs { mac.Mac, objc.BlockRuntime, std.sys.Fs, std.sys.Clock, ui.desktop.Host } {
+    match k {
+        .Area => a.open_shade(.Area)
+        .Window => a.open_shade(.Window)
+        .Scroll => a.open_shade(.Scroll)
+        .Text => a.open_shade(.Text)
+        .AllInOne => a.open_shade(.All)
+        .Timer => a.open_shade(.Timer)
+        .Record => if a.rec is .Some(_) { a.stop_rec(false) } else { a.open_shade(.Record) }
+        .Full => a.shoot_full()
+        .Previous => a.shoot_previous()
+        .OpenFile => a.choose_file()
+        .Paste => { if mac.paste_pic() is .Some(p) { a.edit_pic(p) } else { a.say("No picture on the clipboard") } }
+        .History => { a.show_history = true; a.fresh.push(.History) }
+        .Settings => a.open_settings(a.tab)
+        .Stop => a.stop_rec(false)
+        .Studio => a.choose_video()
+        .Cards => a.reopen_card()
+        .Icons => { a.icons_off = !a.icons_off; a.set.hide_icons = a.icons_off; a.save_settings(); a.remenu = true; a.say(if a.icons_off { "Desktop icons are left out of captures" } else { "Desktop icons are back in captures" }) }
+    }
+}
+
+pub fn App.open_shade(mut a: App, mode: Mode) needs { mac.Mac, objc.BlockRuntime } {
+    if a.shade is .Some(_) || a.scrolling is .Some(_) { return }
+    if !a.may_capture() { return }
+    let .Some(c) = mac.content() else { a.say("macOS did not return the screen"); return }
+    let own = own_windows()
+    let shots: Vec<Shot> = []
+    let (mx, my) = mac.mouse()
+    let on: u64 = 0
+    a.displays = mac.displays()
+    for d in a.displays {
+        if core.holds(d.area, mx, my) { on = shots.len() }
+        shots.push(Shot { d, pic: mac.shoot_display(c, d, own, a.set.cursor, a.set.hide_icons) })
+    }
+    mac.Mac.release(c)
+    if shots.len() == 0 { return }
+    for i in 0..shots.len() { if a.set.freeze { if shots[i].pic is .Some(p) { a.upload(.Shade(i), 0, p, false) } } }
+    let s = Shade { mode, shots: move shots, wins: mac.windows(), on, by_window: mode == .Window }
+    s.at = core.pt(mx - s.shots[on].d.area.x, my - s.shots[on].d.area.y)
+    // All-In-One starts from the last area, ready to adjust.
+    if mode == .All && a.set.area.w > 4.0 {
+        let r = s.shots[on].d.area
+        let last = mac.Box4 { x: a.set.area.x - r.x, y: a.set.area.y - r.y, ..a.set.area }
+        if core.within(last, mac.Box4 { x: 0.0, y: 0.0, w: r.w, h: r.h }) == last { s.sel = last; s.set = true }
+    }
+    a.cam_off = false
+    a.shade = .Some(move s)
+    a.rekey = true
+    a.aim(core.pt(mx, my))
+}
+
+pub fn App.close_shade(mut a: App) needs { mac.Mac } {
+    if a.shade is .Some(s) {
+        for i in 0..s.shots.len() {
+            if s.shots[i].pic is .Some(p) { p.free() }
+            a.gone.push(.Shade(i))
+        }
+    }
+    a.shade = .None
+    a.pop = .None
+    a.rekey = true
+    mac.Mac.cursor_set(mac.Mac.arrow_cursor(mac.cls("NSCursor")))
+}
+
+/// Updates the hovered window and the magnifier for a pointer at a global point.
+priv fn App.aim(mut a: App, _g: core.Pt) needs { mac.Mac } {
+    let up: Option<mac.Pic> = .None
+    let ix: u64 = 0
+    match move std.mem.take(mut a.shade) {
+        .None => ()
+        .Some(s) => {
+        ix = s.on
+        let d = s.shots[s.on].d
+        s.hover = .None
+        if s.by_window {
+            for i in 0..s.wins.len() {
+                if core.holds(s.wins[i].area, s.at.x + d.area.x, s.at.y + d.area.y) { s.hover = .Some(i); break }
+            }
+        }
+        if a.set.magnifier && !s.by_window && !s.set {
+            if s.shots[s.on].pic is .Some(p) {
+                // 17 by 17 pixels around the pointer, eight times larger.
+                if mac.Canvas.new(136.0, 136.0) is .Some(c) {
+                    mac.Mac.quality(c.ctx, 1)
+                    let px = std.f64.floor(s.at.x * d.scale)
+                    let py = std.f64.floor(s.at.y * d.scale)
+                    c.fill_rect(0.0, 0.0, 136.0, 136.0, mac.rgb(0x000000))
+                    let r = core.within(mac.Box4 { x: px - 8.0, y: py - 8.0, w: 17.0, h: 17.0 }, mac.Box4 { x: 0.0, y: 0.0, w: p.w, h: p.h })
+                    if p.crop(r.x, r.y, r.w, r.h) is .Some(q) {
+                        c.image(q, (r.x - px + 8.0) * 8.0, (r.y - py + 8.0) * 8.0, r.w * 8.0, r.h * 8.0)
+                        q.free()
+                    }
+                    let b = c.pixels()
+                    let m = (68 * 136 + 68) * 4
+                    s.hex = core.hex_color(b[m], b[m + 1], b[m + 2])
+                    up = c.pic()
+                    c.free()
+                }
+            }
+        }
+        a.shade = .Some(move s)
+        }
+    }
+    if up is .Some(p) { a.upload(.Shade(ix), 1, p, false); p.free() }
+    mac.Mac.cursor_set(mac.Mac.crosshair(mac.cls("NSCursor")))
+}
+
+/// The whole selection on its display.
+priv fn chosen(s: Shade) -> mac.Box4 { core.within(s.sel, mac.Box4 { x: 0.0, y: 0.0, w: s.shots[s.on].d.area.w, h: s.shots[s.on].d.area.h }) }
+
+pub fn App.shade_do(mut a: App, ix: u64, move m: ShadeDo) needs { mac.Mac, objc.BlockRuntime, std.sys.Fs, std.sys.Clock } {
+    if a.pop is .Some(_) {
+        let keep = match m { .Move(_, _, _) | .Up | .Aspect(_) | .Delay(_) => true, _ => false }
+        if !keep { a.pop = .None }
+        // Escape closes the menu first.
+        if m is .Key(0) { return }
+    }
+    let fire = false
+    let window: Option<u32> = .None
+    let next: Option<Mode> = .None
+    let moved = false
+    let stop = false
+    let bring: i32 = 0
+    let options: Option<u64> = .None
+    match move std.mem.take(mut a.shade) {
+        .None => ()
+        .Some(s) => {
+        let lim = mac.Box4 { x: 0.0, y: 0.0, w: s.shots[s.on].d.area.w, h: s.shots[s.on].d.area.h }
+        match move m {
+            .Down(x, y) => {
+                s.at = core.pt(x, y)
+                if s.by_window {
+                    s.on = ix
+                    if s.hover is .Some(h) { if s.mode == .Record || s.timed { bring = choose_window(mut s, h) } else { window = .Some(s.wins[h].id) } }
+                } else {
+                    let h = if s.set && ix == s.on { core.handle_at(s.sel, x, y, 9.0) } else { Option<u64>.None }
+                    if h is .Some(_) { s.handle = h } else if s.set && ix == s.on && core.holds(s.sel, x, y) { s.moving = true } else {
+                        s.on = ix
+                        s.set = false
+                        s.pick = 0
+                        s.sel = mac.Box4 { x, y, w: 0.0, h: 0.0 }
+                        s.from = .Some(core.pt(x, y))
+                    }
+                }
+            }
+            .Move(x, y, shift) => {
+                let p = core.pt(x, y)
+                let dx = x - s.at.x
+                let dy = y - s.at.y
+                if s.from is .None && s.handle is .None && !s.moving { s.on = ix }
+                s.at = p
+                moved = true
+                let ratio = if shift { 1.0 } else { core.ASPECTS[s.aspect] }
+                if s.from is .Some(f) { s.sel = core.span(f, core.lock_aspect(f, p, ratio)) }
+                if s.moving { s.sel = core.keep_inside(mac.Box4 { x: s.sel.x + dx, y: s.sel.y + dy, ..s.sel }, lim) }
+                if s.handle is .Some(h) {
+                    let corner = h % 2 == 0
+                    let anchor = core.handle(s.sel, (h + 4) % 8)
+                    if corner && ratio > 0.0 {
+                        s.sel = core.span(anchor, core.lock_aspect(anchor, p, ratio))
+                    } else {
+                        s.sel = core.resize(s.sel, h, p)
+                    }
+                }
+            }
+            .Up => {
+                let drew = s.from is .Some(_)
+                s.from = .None
+                s.handle = .None
+                s.moving = false
+                if drew {
+                    if s.sel.w < 4.0 || s.sel.h < 4.0 { s.sel = mac.Box4 {}; s.set = false } else {
+                        s.set = true
+                        fire = s.mode == .Area || s.mode == .Text || s.mode == .Scroll || s.mode == .Timer
+                    }
+                }
+            }
+            .Key(k) => {
+                match k {
+                    0 => stop = true
+                    1 => {
+                        if s.typed.len() > 0 { size_typed(mut s) } else if s.set { fire = true } else if s.by_window { if s.hover is .Some(h) { if s.mode == .Record || s.timed { bring = choose_window(mut s, h) } else { window = .Some(s.wins[h].id) } } }
+                    }
+                    2 => { s.by_window = !s.by_window; s.pick = if s.by_window { 1 } else { 0 }; s.set = false; s.sel = mac.Box4 {}; moved = true }
+                    3 => s.sel = core.keep_inside(mac.Box4 { x: s.sel.x - 1.0, ..s.sel }, lim)
+                    4 => s.sel = core.keep_inside(mac.Box4 { x: s.sel.x + 1.0, ..s.sel }, lim)
+                    5 => s.sel = core.keep_inside(mac.Box4 { y: s.sel.y - 1.0, ..s.sel }, lim)
+                    6 => s.sel = core.keep_inside(mac.Box4 { y: s.sel.y + 1.0, ..s.sel }, lim)
+                    7 => { if s.typed.len() > 0 { s.typed = s.typed[0..s.typed.len() - 1].clone() } }
+                    8 => { if s.typed.len() > 0 && !s.typed.contains("x") { s.typed.push("x") } }
+                    _ => { if s.typed.len() < 9 { s.typed.push("${k - 10}") } }
+                }
+            }
+            .Aspect(i) => {
+                s.aspect = i
+                if s.set && i > 0 {
+                    let o = core.pt(s.sel.x, s.sel.y)
+                    s.sel = core.within(core.span(o, core.lock_aspect(o, core.pt(s.sel.x + s.sel.w, s.sel.y), core.ASPECTS[i])), lim)
+                }
+            }
+            .Region => { s.by_window = false; s.pick = 0; s.set = false; s.sel = mac.Box4 {} }
+            .Window => { s.by_window = true; s.pick = 1; s.set = false; s.sel = mac.Box4 {} }
+            .Options => { stop = true; options = .Some(if s.mode == .Record { 4 } else { 2 }) }
+            .Shoot => fire = true
+            .Full => {
+                let r = s.shots[ix].d.area
+                s.on = ix
+                s.by_window = false
+                s.pick = 2
+                s.hover = .None
+                s.sel = mac.Box4 { x: 0.0, y: 0.0, w: r.w, h: r.h }
+                s.set = true
+            }
+            .Scroll => next = .Some(.Scroll)
+            .Record => s.mode = .Record
+            .Photo => s.mode = .All
+            .Text => next = .Some(.Text)
+            .Delay(n) => { s.timed = n > 0; if n > 0 { a.set.timer = n } }
+            .Cancel => stop = true
+        }
+        // Without an area yet, scrolling and text wait for one.
+        if next is .Some(n) { s.mode = n; fire = s.set; if !s.set { s.by_window = false; s.pick = 0 } }
+        a.shade = .Some(move s)
+        }
+    }
+    if bring != 0 { mac.bring_forward(bring) }
+    if stop { a.close_shade(); if options is .Some(t) { a.open_settings(t) }; return }
+    if window is .Some(id) { a.shoot_window(id); return }
+    if fire { a.commit_area(); return }
+    if moved { a.aim(core.Pt {}) }
+}
+
+/// Selects the area of window `h` for a recording, and returns its app so it can come forward.
+priv fn choose_window(mut s: Shade, h: u64) -> i32 {
+    let d = s.shots[s.on].d.area
+    let w = s.wins[h].area
+    s.sel = core.within(mac.Box4 { x: w.x - d.x, y: w.y - d.y, ..w }, mac.Box4 { x: 0.0, y: 0.0, w: d.w, h: d.h })
+    s.set = s.sel.w >= 4.0 && s.sel.h >= 4.0
+    s.by_window = !s.set
+    s.pick = 1
+    s.hover = .None
+    s.wins[h].pid
+}
+
+priv fn size_typed(mut s: Shade) {
+    let cut = s.typed.find("x") catch { _ => s.typed.len() }
+    let w = std.num.parse_f64(s.typed[0..cut]) catch { _ => 0.0 }
+    let h = if cut < s.typed.len() { std.num.parse_f64(s.typed[cut + 1..s.typed.len()]) catch { _ => w } } else { w }
+    s.typed = ""
+    if w < 4.0 || h < 4.0 { return }
+    let d = s.shots[s.on].d.area
+    let c = if s.set { core.pt(s.sel.x + s.sel.w / 2.0, s.sel.y + s.sel.h / 2.0) } else { s.at }
+    let r = mac.Box4 { x: c.x - w / 2.0, y: c.y - h / 2.0, w, h }
+    s.sel = core.within(core.keep_inside(r, mac.Box4 { x: 0.0, y: 0.0, w: d.w, h: d.h }), mac.Box4 { x: 0.0, y: 0.0, w: d.w, h: d.h })
+    s.set = true
+    s.by_window = false
+}
+
+/// Uses the selected area for whatever the overlay was opened for.
+priv fn App.commit_area(mut a: App) needs { mac.Mac, objc.BlockRuntime, std.sys.Fs, std.sys.Clock } {
+    let r = mac.Box4 {}
+    let d = mac.display_at(0.0, 0.0)
+    let mode: Mode = .Area
+    let cut: Option<mac.Pic> = .None
+    if a.shade is .Some(s) {
+        r = chosen(s)
+        d = s.shots[s.on].d
+        mode = if s.mode == .All && s.timed { .Timer } else { s.mode }
+        if a.set.freeze || mode == .Text { if s.shots[s.on].pic is .Some(p) { cut = p.crop(r.x * d.scale, r.y * d.scale, r.w * d.scale, r.h * d.scale) } }
+    }
+    if r.w < 2.0 || r.h < 2.0 { return }
+    a.set.area = mac.Box4 { x: r.x + d.area.x, y: r.y + d.area.y, ..r }
+    a.save_settings()
+    a.close_shade()
+    match mode {
+        .Record => { drop_pic(cut); a.count_down(d, .Record(r)) }
+        .Scroll => { drop_pic(cut); a.start_scroll(d, r) }
+        .Timer => { drop_pic(cut); a.count = .Some(Count { d, until: a.now + a.set.timer * 1_000_000_000, then: .Area(r) }) }
+        .Text => { if cut is .Some(p) { a.read_out(p); p.free() } }
+        _ => { if cut is .Some(p) { a.deliver(p, d.scale) } else { a.shoot_area(d, r) } }
+    }
+}
+
+priv fn drop_pic(p: Option<mac.Pic>) needs { mac.Mac } { if p is .Some(x) { x.free() } }
+
+/// Takes a fresh picture of `r` on `d`.
+pub fn App.shoot_area(mut a: App, d: mac.Display, r: mac.Box4) needs { mac.Mac, objc.BlockRuntime, std.sys.Fs, std.sys.Clock } {
+    let .Some(c) = mac.content() else { a.say("macOS did not return the screen"); return }
+    let p = mac.shoot_display(c, d, own_windows(), a.set.cursor, a.set.hide_icons)
+    mac.Mac.release(c)
+    if p is .Some(x) {
+        if x.crop(r.x * d.scale, r.y * d.scale, r.w * d.scale, r.h * d.scale) is .Some(q) { a.deliver(q, d.scale) }
+        x.free()
+    } else { a.say("The capture failed") }
+}
+
+pub fn App.shoot_full(mut a: App) needs { mac.Mac, objc.BlockRuntime, std.sys.Fs, std.sys.Clock } {
+    if !a.may_capture() { return }
+    let (x, y) = mac.mouse()
+    let d = mac.display_at(x, y)
+    a.shoot_area(d, mac.Box4 { x: 0.0, y: 0.0, w: d.area.w, h: d.area.h })
+}
+
+pub fn App.shoot_previous(mut a: App) needs { mac.Mac, objc.BlockRuntime, std.sys.Fs, std.sys.Clock } {
+    if a.set.area.w < 2.0 { a.open_shade(.Area); return }
+    if !a.may_capture() { return }
+    let r = a.set.area
+    let d = mac.display_at(r.x + r.w / 2.0, r.y + r.h / 2.0)
+    a.shoot_area(d, mac.Box4 { x: r.x - d.area.x, y: r.y - d.area.y, ..r })
+}
+
+/// Captures one window, with the chosen background behind it.
+priv fn App.shoot_window(mut a: App, id: u32) needs { mac.Mac, objc.BlockRuntime, std.sys.Fs, std.sys.Clock } {
+    let d = mac.display_at(0.0, 0.0)
+    if a.shade is .Some(s) { d = s.shots[s.on].d }
+    a.close_shade()
+    let .Some(c) = mac.content() else { return }
+    let dressed = a.set.window_back != 0
+    let p = mac.shoot_window(c, id, a.set.window_shadow && !dressed)
+    let wall: Option<mac.Pic> = if a.set.window_back == 1 { mac.shoot_wallpaper(c, d) } else { .None }
+    mac.Mac.release(c)
+    let .Some(shot) = p else { a.say("That window could not be captured"); return }
+    if !dressed { a.deliver(shot, d.scale); return }
+    let back = if a.set.window_back == 1 { core.Backdrop { on: true, fill: .Wallpaper, pad: 0.07, radius: 11.0 * d.scale } } else { dressed_up(a.set.back) }
+    let done = core.render(core.Doc { back: move back }, [shot], wall)
+    drop_pic(wall)
+    shot.free()
+    if done is .Some(q) { a.deliver(q, d.scale) }
+}
+
+// ---- Self-timer and countdown
+
+pub fn App.count_down(mut a: App, d: mac.Display, then: Then) needs { mac.Mac, objc.BlockRuntime, std.sys.Fs, std.sys.Clock } {
+    if a.set.countdown { a.count = .Some(Count { d, until: a.now + 3_000_000_000, then }) } else { a.finish_count(Count { d, until: 0, then }) }
+}
+
+pub fn App.finish_count(mut a: App, c: Count) needs { mac.Mac, objc.BlockRuntime, std.sys.Fs, std.sys.Clock } {
+    a.count = .None
+    match c.then {
+        .Full => a.shoot_full()
+        .Area(r) => a.shoot_area(c.d, r)
+        .Record(r) => a.start_rec(c.d, r)
+    }
+}
+
+// ---- Scrolling capture
+
+priv fn App.start_scroll(mut a: App, d: mac.Display, r: mac.Box4) needs { mac.Mac } {
+    let w = std.f64.round(r.w * d.scale).to_u64()
+    let h = std.f64.round(r.h * d.scale).to_u64()
+    a.scrolling = .Some(Scrolling { d, area: r, scale: d.scale, joiner: core.Stitch.new(w, h), px_w: w, px_h: h })
+}
+
+/// The scrolling area's pixels right now.
+priv fn App.scroll_pixels(a: App) -> Option<Vec<u8>> needs { mac.Mac, objc.BlockRuntime } {
+    let .Some(s) = a.scrolling else { return .None }
+    let .Some(c) = mac.content() else { return .None }
+    let shot = mac.shoot_display(c, s.d, own_windows(), false, a.set.hide_icons)
+    mac.Mac.release(c)
+    let .Some(p) = shot else { return .None }
+    let part = p.crop(s.area.x * s.scale, s.area.y * s.scale, s.px_w.to_f64(), s.px_h.to_f64())
+    p.free()
+    let .Some(q) = part else { return .None }
+    let px = q.pixels()
+    q.free()
+    if px.len() == s.px_w * s.px_h * 4 { .Some(move px) } else { .None }
+}
+
+pub fn App.scroll_tick(mut a: App) needs { mac.Mac, objc.BlockRuntime, std.sys.Fs, std.sys.Clock } {
+    let .Some(px) = a.scroll_pixels() else { return }
+    let done = false
+    match move std.mem.take(mut a.scrolling) {
+        .None => ()
+        .Some(s) => {
+        let j = if s.across { s.joiner.add(core.transpose(px, s.px_w, s.px_h)) } else { s.joiner.add(px) }
+        match j {
+            .Still => s.still += 1
+            .Lost => s.lost = true
+            _ => { s.still = 0; s.lost = false }
+        }
+        // Automatic scrolling ends when the page stops moving, or before the picture gets unwieldy.
+        if s.auto && (s.still > 4 || s.joiner.height() > 40000) { done = true }
+        if s.auto && !done {
+            let step = (std.f64.min(s.area.h, 600.0) * 0.45).to_i32()
+            mac.scroll_at(s.d.area.x + s.area.x + s.area.w / 2.0, s.d.area.y + s.area.y + s.area.h / 2.0, if s.across { 0 } else { 0 - step }, if s.across { 0 - step } else { 0 })
+        }
+        a.scrolling = .Some(move s)
+        }
+    }
+    if done { a.finish_scroll() }
+}
+
+pub fn App.scroll_auto(mut a: App) needs { mac.Mac } {
+    if !mac.can_control() {
+        mac.ask_control()
+        a.say("Auto-scroll needs Accessibility access. You can still scroll by hand.")
+        return
+    }
+    match move std.mem.take(mut a.scrolling) {
+        .None => ()
+        .Some(s) => { s.auto = !s.auto; s.still = 0
+        a.scrolling = .Some(move s)
+        }
+    }
+}
+
+pub fn App.finish_scroll(mut a: App) needs { mac.Mac, std.sys.Fs, std.sys.Clock } {
+    let out: Option<mac.Pic> = .None
+    let k: f64 = 2.0
+    if a.scrolling is .Some(s) {
+        k = s.scale
+        let n = s.joiner.height()
+        let px = s.joiner.finish()
+        if px.len() > 0 { out = if s.across { mac.from_pixels(n, s.px_h, core.transpose(px, s.px_h, n)) } else { mac.from_pixels(s.px_w, n, px) } }
+    }
+    a.scrolling = .None
+    if out is .Some(p) { a.deliver(p, k) } else { a.say("Nothing was captured") }
+}
+
+/// Switches between vertical and horizontal stitching, starting again.
+pub fn App.scroll_across(mut a: App) {
+    match move std.mem.take(mut a.scrolling) {
+        .None => ()
+        .Some(s) => {
+        s.across = !s.across
+        s.joiner = if s.across { core.Stitch.new(s.px_h, s.px_w) } else { core.Stitch.new(s.px_w, s.px_h) }
+        s.still = 0
+        a.scrolling = .Some(move s)
+        }
+    }
+}
+
+priv fn dressed_up(b: core.Backdrop) -> core.Backdrop { let c = b.clone(); c.on = true; c }

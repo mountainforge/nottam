@@ -1,0 +1,392 @@
+/// Everything the running app knows, and every message that changes it.
+namespace app
+
+@derive(Copy, Eq, Show)
+pub enum Win { Anchor, Shade(u64), Cards, Pin(u64), Editor(u64), Settings, History, Bar, Edge, Clicks, Keys, Camera, Studio, Toast, Count, Scroll, Tip }
+
+/// Window titles double as lookup keys. Those starting with `nottam-ui` never appear in captures.
+pub fn title(w: Win) -> str {
+    match w {
+        .Anchor => "nottam-ui anchor"
+        .Shade(i) => "nottam-ui shade $i"
+        .Cards => "nottam-ui cards"
+        .Pin(i) => "Pinned Screenshot $i"
+        .Editor(i) => "Annotate $i"
+        .Settings => "Nottam Settings"
+        .History => "Capture History"
+        .Bar => "nottam-ui bar"
+        .Edge => "nottam-ui edge"
+        .Clicks => "nottam-live clicks"
+        .Keys => "nottam-live keys"
+        .Camera => "nottam-live camera"
+        .Studio => "Video Studio"
+        .Toast => "nottam-ui toast"
+        .Count => "nottam-ui count"
+        .Scroll => "nottam-ui scroll"
+        .Tip => "nottam-ui tip"
+    }
+}
+
+/// What the capture overlay is choosing an area for.
+@derive(Copy, Eq) pub enum Mode { Area, Window, Scroll, Text, All, Record, Timer }
+
+@derive(Copy) pub struct Shot { pub d: mac.Display, pub pic: Option<mac.Pic> }
+
+/// The capture overlay, while it is up.
+pub struct Shade {
+    pub mode: Mode
+    pub shots: Vec<Shot>
+    pub wins: Vec<mac.WinInfo>
+    /// The display being used, and the pointer on it.
+    pub on: u64 = 0
+    pub at: core.Pt = core.Pt {}
+    pub from: Option<core.Pt> = .None
+    /// The selection, in points on display `on`.
+    pub sel: mac.Box4 = mac.Box4 {}
+    /// The selection is made and can be moved, resized and acted on.
+    pub set: bool = false
+    pub handle: Option<u64> = .None
+    pub moving: bool = false
+    pub by_window: bool = false
+    /// What a recording covers: 0 an area, 1 a window, 2 the whole screen.
+    pub pick: u64 = 0
+    pub hover: Option<u64> = .None
+    pub aspect: u64 = 0
+    /// Waits for the self-timer after Capture.
+    pub timed: bool = false
+    /// A size being typed, such as `800x60`.
+    pub typed: str = ""
+    pub hex: str = ""
+}
+
+pub struct Card { pub item: core.Item, pub born: u64, pub hover: bool = false, pub press: Option<core.Pt> = .None, pub slide: f64 = 0.0, pub ratio: f64 = 1.5 }
+
+pub struct Pin {
+    pub id: u64
+    pub pic: mac.Pic
+    pub item: u64
+    /// Top-left corner and size in screen points.
+    pub at: mac.Box4
+    pub alpha: f64 = 1.0
+    pub locked: bool = false
+    pub hover: bool = false
+    /// Pointer offset inside the pin while dragging.
+    pub grab: Option<core.Pt> = .None
+    pub shown: bool = false
+}
+
+@derive(Copy, Eq) pub enum Drag { None, New, Move(core.Pt), Handle(u64), End(u64), Crop(u64), CropMove(core.Pt) }
+
+pub struct Editor {
+    pub id: u64
+    pub item: u64
+    pub name: str
+    pub doc: core.Doc
+    pub pics: Vec<mac.Pic>
+    pub undo: Vec<core.Doc> = []
+    pub redo: Vec<core.Doc> = []
+    pub tool: core.Tool = .Arrow
+    pub color: mac.Rgba
+    pub width: f64
+    pub style: u64 = 0
+    /// The last tool used from each toolbar group.
+    pub recent: [core.Tool; 3] = [.Box, .Pencil, .Pixelate]
+    /// The tool to return to after cropping.
+    pub prev: core.Tool = .Arrow
+    pub sel: Option<u64> = .None
+    /// The mark under the pointer.
+    pub over: Option<u64> = .None
+    /// The mark being dragged has moved, so undo knows where it was.
+    pub moved: bool = false
+    pub drag: Drag = .None
+    pub typing: bool = false
+    pub crop: mac.Box4 = mac.Box4 {}
+    pub aspect: u64 = 0
+    pub patches: core.Patches = core.Patches {}
+    pub art: Option<mac.Pic> = .None
+    pub wall: Option<mac.Pic> = .None
+    pub lines: Option<Vec<mac.TextBox>> = .None
+    /// Window size, and extra zoom on top of fitting.
+    pub w: f64 = 1080.0
+    pub h: f64 = 720.0
+    pub zoom: f64 = 1.0
+    pub stale: bool = true
+    pub size_text: str = ""
+}
+
+/// How a studio video looks.
+@derive(Eq, std.Json)
+pub struct Look {
+    pub back: core.Backdrop = core.Backdrop { on: true, preset: 4, pad: 0.06 }
+    pub auto_zoom: bool = true
+    pub scale: f64 = 2.0
+    pub smooth: f64 = 0.35
+    pub cursor: f64 = 1.6
+    /// 0 arrow, 1 dot, 2 hidden.
+    pub pointer: u64 = 0
+    pub ripple: bool = true
+    pub motion: bool = true
+    pub from: f64 = 0.0
+    pub to: f64 = 1000000.0
+    pub fps: u64 = 60
+    pub max: f64 = 1920.0
+    pub zooms: Vec<core.Zoom> = []
+}
+
+/// A zoom being dragged on the timeline. `at` is where the press was, in seconds.
+@derive(Copy) pub struct ZoomGrab { pub i: u64, pub part: core.Part, pub was: core.Zoom, pub at: f64, pub live: bool = false, pub new: bool = false }
+
+pub struct Studio {
+    pub item: core.Item
+    pub movie: mac.Movie
+    pub player: mac.Player
+    pub spots: Vec<core.Spot>
+    pub look: Look
+    pub t: f64 = 0.0
+    pub playing: bool = false
+    pub stale: bool = true
+    pub pick: Option<u64> = .None
+    pub grab: Option<ZoomGrab> = .None
+    /// Where the pointer rests on the zoom track, in seconds.
+    pub over: Option<f64> = .None
+    pub undo: Vec<Vec<core.Zoom>> = []
+    pub redo: Vec<Vec<core.Zoom>> = []
+    /// Names the last change, so one slider drag is one undo.
+    pub undo_tag: str = ""
+    /// The panel page: zoom, pointer or background.
+    pub page: u64 = 0
+    /// The time of the still shown for aiming a zoom.
+    pub still: f64 = -1.0
+    pub w: f64 = 1120.0
+    pub h: f64 = 740.0
+}
+
+/// A video being written, a few frames per turn so the app stays responsive.
+pub struct Job {
+    pub movie: mac.Movie
+    pub source: core.Item
+    pub out: str
+    pub writer: Option<mac.Writer> = .None
+    pub gif: Option<mac.GifWriter> = .None
+    pub look: Option<Look> = .None
+    pub spots: Vec<core.Spot> = []
+    pub from: f64
+    pub fps: f64
+    pub i: u64 = 0
+    pub n: u64
+    pub w: f64
+    pub h: f64
+    pub sound: bool = false
+}
+
+@derive(Copy) pub struct Ripple { pub x: f64, pub y: f64, pub born: u64, pub up: u64 = 0 }
+
+/// A recording in progress.
+pub struct Rec {
+    pub d: mac.Display
+    /// The recorded area, in points on `d`.
+    pub area: mac.Box4
+    pub stream: Option<mac.Stream> = .None
+    pub parts: Vec<str> = []
+    /// Set while the finished file is still being closed.
+    pub ending: bool = false
+    pub ending_at: u64 = 0
+    /// Stopped streams, kept until their files are complete.
+    pub old: Vec<mac.Stream> = []
+    pub discard: bool = false
+    pub paused: bool = false
+    pub since: u64 = 0
+    pub total: u64 = 0
+    pub monitors: Option<mac.Monitors> = .None
+    pub spots: Vec<core.Spot> = []
+    pub down: bool = false
+    pub ripples: Vec<Ripple> = []
+    pub label: str = ""
+    pub label_at: u64 = 0
+}
+
+pub struct Scrolling {
+    pub d: mac.Display
+    pub area: mac.Box4
+    pub scale: f64
+    pub joiner: core.Stitch
+    pub across: bool = false
+    pub auto: bool = false
+    pub still: u64 = 0
+    pub lost: bool = false
+    pub px_w: u64
+    pub px_h: u64
+}
+
+@derive(Copy, Eq) pub enum Then { Full, Area(mac.Box4), Record(mac.Box4) }
+@derive(Copy) pub struct Count { pub d: mac.Display, pub until: u64, pub then: Then }
+
+/// An uploaded picture a window can draw.
+@derive(Copy) pub struct Tex { pub win: Win, pub key: u64, pub id: ui.ImageId, pub w: f64, pub h: f64 }
+pub struct Upload { pub win: Win, pub key: u64, pub px: Vec<u8>, pub w: u64, pub h: u64 }
+
+/// An open menu: its window, its name, and the button it hangs from.
+pub struct Pop { pub win: Win, pub name: str, pub from: mac.Box4 }
+
+pub struct App {
+    pub set: core.Settings
+    pub hist: core.History
+    /// Application Support folder.
+    pub dir: str
+    pub target: mac.Obj
+    pub menu: mac.Menu
+    pub status: mac.StatusItem
+    pub now: u64 = 0
+    pub next: u64 = 1
+    pub displays: Vec<mac.Display> = []
+    pub shade: Option<Shade> = .None
+    pub cards: Vec<Card> = []
+    pub closed: Vec<u64> = []
+    /// The display showing the cards.
+    pub card_on: mac.Display
+    pub hide_cards: bool = false
+    pub pins: Vec<Pin> = []
+    pub editors: Vec<Editor> = []
+    pub studio: Option<Studio> = .None
+    pub job: Option<Job> = .None
+    pub rec: Option<Rec> = .None
+    pub scrolling: Option<Scrolling> = .None
+    pub count: Option<Count> = .None
+    pub toast: str = ""
+    pub toast_until: u64 = 0
+    pub show_settings: bool = false
+    pub tab: u64 = 0
+    /// Index of the shortcut waiting for a key press.
+    pub catching: Option<u64> = .None
+    pub show_history: bool = false
+    pub filter: u64 = 0
+    pub texes: Vec<Tex> = []
+    pub uploads: Vec<Upload> = []
+    /// Every picture held by an open window, used or not.
+    pub live: Vec<Tex> = []
+    /// Set by "restart" until the discarded recording has closed.
+    pub again: Option<(mac.Display, mac.Box4)> = .None
+    pub gone: Vec<Win> = []
+    pub rekey: bool = true
+    pub remenu: bool = true
+    pub icons_off: bool = false
+    /// The editor waiting for the colour sampler.
+    pub next_color: u64 = 0
+    pub quit: bool = false
+    /// Quitting once the recording has been saved.
+    pub leaving: bool = false
+    /// The hint for the control under the pointer, and where it shows once the pointer has rested.
+    pub tip: str = ""
+    pub tip_at: u64 = 0
+    pub tip_box: Option<mac.Box4> = .None
+    pub tip_from: core.Pt = core.Pt {}
+    /// The camera, open from setting up a recording until its end.
+    pub cam: Option<mac.Camera> = .None
+    pub cam_size: f64 = 0.0
+    /// The camera is showing pictures.
+    pub cam_live: bool = false
+    /// The camera could not be used, so this recording goes without it.
+    pub cam_off: bool = false
+    /// The open menu.
+    pub pop: Option<Pop> = .None
+    /// An editor has just opened or a menu has taken the keyboard from it.
+    pub need_focus: bool = true
+    pub can_see: bool = true
+    pub can_control: bool = true
+    /// Windows that still need native setup once open.
+    pub fresh: Vec<Win> = []
+}
+
+pub enum CardDo { Hover(bool), Press(f64, f64), Move(f64, f64), Up, Swipe(f64), Copy, Save, Edit, Pin, Close, Trash, Text }
+pub enum PinDo { Hover(bool), Grab(f64, f64), Move, Drop, Zoom(f64), Alpha(f64), Nudge(f64, f64), Close, Lock, Copy, Edit }
+pub enum EdDo {
+    Tool(core.Tool), Style(u64), Color(mac.Rgba), Width(f64), Down(f64, f64, u64), Move(f64, f64, bool), Up(f64, f64), Wheel(f64)
+    Key(ui.KeyIn, ui.Mods), Type(str), Sized(f64, f64), Undo, Redo, Delete, Duplicate, Back(core.Backdrop), Art, SaveLook, Look(u64)
+    Aspect(u64), CropDone, CropCancel, Turn(core.Turn), Resize, SizeText(str), Zoom(f64), AddFile, AddItem(u64), Paste, Sampler, KeepColor
+    Copy, Save, SaveAs, Project, Drag, Share(f64, f64), Pin, Close, Text(str)
+}
+pub enum ShadeDo { Down(f64, f64), Move(f64, f64, bool), Up, Key(u64), Shoot, Region, Window, Full, Options, Scroll, Record, Photo, Text, Delay(u64), Aspect(u64), Cancel }
+pub enum StudioDo { Play, Seek(f64), Look(Look), Back(core.Backdrop), From(f64), To(f64), PickZoom(u64), DropZoom, AddZoom, AutoZooms, ZoomDown(f64), ZoomMove(f64), ZoomUp, Over(f64), Level(f64), Follow(bool), Aim(f64, f64), Undo, Redo, Page(u64), Sized(f64, f64), Export, Close, Tick, Art }
+pub enum HistDo { Filter(u64), Show(u64), Copy(u64), Edit(u64), Reveal(u64), Pin(u64), Delete(u64), Clear, Close }
+
+pub enum Msg {
+    Notes
+    Tick
+    Sweep
+    Frame
+    Quit
+    Do(core.Action)
+    Shade(u64, ShadeDo)
+    Card(u64, CardDo)
+    Pin(u64, PinDo)
+    Ed(u64, EdDo)
+    Studio(StudioDo)
+    Hist(HistDo)
+    Prefs(core.Settings)
+    Tab(u64)
+    Catch(u64)
+    Caught(ui.KeyIn, ui.Mods)
+    Folder
+    CloseSettings
+    OpenSettings(u64)
+    /// Opens the System Settings page for a permission: 0 screen recording, 1 accessibility.
+    Allow(u64)
+    Open(Win, str, mac.Box4)
+    Shut
+    Tip(str)
+    TipOff(str)
+    RecStop
+    RecPause
+    RecDiscard
+    RecRestart
+    ScrollAuto
+    ScrollAcross
+    ScrollDone
+    ScrollCancel
+    CountCancel
+    Link(str)
+    Nothing
+}
+
+pub fn App.fresh_id(mut a: App) -> u64 { let i = a.next; a.next += 1; i }
+
+pub fn App.tex(a: App, w: Win, key: u64) -> ui.ImageId {
+    for t in a.texes { if t.win == w && t.key == key { return t.id } }
+    ui.ImageId.none()
+}
+
+pub fn App.editor(a: App, id: u64) -> Option<u64> {
+    for i in 0..a.editors.len() { if a.editors[i].id == id { return .Some(i) } }
+    .None
+}
+pub fn App.card(a: App, id: u64) -> Option<u64> {
+    for i in 0..a.cards.len() { if a.cards[i].item.id == id { return .Some(i) } }
+    .None
+}
+pub fn App.pin(a: App, id: u64) -> Option<u64> {
+    for i in 0..a.pins.len() { if a.pins[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Queues a picture for a window. Only the newest upload for a key is kept.
+pub fn App.upload(mut a: App, win: Win, key: u64, p: mac.Pic, clear: bool) needs { mac.Mac } {
+    let px = p.pixels()
+    if clear { mac.straight(mut px) }
+    a.uploads.retain { u => !(u.win == win && u.key == key) }
+    a.uploads.push(Upload { win, key, px: move px, w: p.w.to_u64(), h: p.h.to_u64() })
+}
+
+/// Drops a closed window's pictures.
+pub fn App.forget(mut a: App, win: Win) {
+    a.uploads.retain { u => u.win != win }
+    a.texes.retain { t => t.win != win }
+}
+
+pub fn App.say(mut a: App, s: str) {
+    a.toast = s.clone()
+    a.toast_until = a.now + 3_200_000_000
+}
+
+pub fn App.after(a: App, id: u64) -> Option<core.Item> {
+    match a.hist.find(id) { .Some(i) => .Some(a.hist.items[i].clone()), .None => .None }
+}

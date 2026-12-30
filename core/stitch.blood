@@ -1,0 +1,131 @@
+/// Joins the frames of a scrolling capture. Each new frame is lined up with the last one by
+/// comparing coarse row signatures, and only the rows that scrolled into view are added.
+namespace core
+
+const BINS: u64 = 48
+
+pub struct Stitch {
+    w: u64
+    h: u64
+    /// RGBA rows joined so far, without the fixed footer.
+    rows: Vec<u8> = []
+    last: Vec<u8> = []
+    last_sig: Vec<i32> = []
+    /// Rows at the bottom that never scroll, such as a tab bar.
+    foot: u64 = 0
+    started: bool = false
+}
+
+@derive(Copy, Eq, Show) pub enum Joined { First, Added(u64), Still, Lost }
+
+pub fn Stitch.new(w: u64, h: u64) -> Stitch { Stitch { w, h } }
+
+priv fn signature(px: Vec<u8>, w: u64, h: u64) -> Vec<i32> {
+    let out: Vec<i32> = Vec.filled(h * BINS, 0)
+    for y in 0..h {
+        for b in 0..BINS {
+            let x0 = b * w / BINS
+            let x1 = std.num.max(x0 + 1, (b + 1) * w / BINS)
+            let sum: u64 = 0
+            let n: u64 = 0
+            let x = x0
+            while x < x1 && x < w {
+                let i = (y * w + x) * 4
+                sum += px[i].to_u64() + px[i + 1].to_u64() * 2 + px[i + 2].to_u64()
+                n += 1
+                x += 2
+            }
+            out[y * BINS + b] = (sum / std.num.max(n, 1u64)).to_i32()
+        }
+    }
+    out
+}
+
+priv fn row_gap(a: Vec<i32>, ay: u64, b: Vec<i32>, by: u64) -> i64 {
+    let s: i64 = 0
+    for k in 0..BINS {
+        let d = (a[ay * BINS + k] - b[by * BINS + k]).to_i64()
+        s += if d < 0 { 0 - d } else { d }
+    }
+    s
+}
+
+/// Adds a frame. `Still` means nothing moved, `Lost` that no overlap was found.
+pub fn Stitch.add(mut s: Stitch, px: Vec<u8>) -> Joined {
+    if px.len() < s.w * s.h * 4 { return .Lost }
+    let sig = signature(px, s.w, s.h)
+    if !s.started {
+        s.started = true
+        s.rows = px.clone()
+        s.last = px.clone()
+        s.last_sig = move sig
+        return .First
+    }
+    // Rows that did not move at the top and bottom are fixed bars, not scrolled content.
+    let head: u64 = 0
+    while head < s.h && row_gap(s.last_sig, head, sig, head) < 24 { head += 1 }
+    if head >= s.h { return .Still }
+    let foot: u64 = 0
+    while foot < s.h - head && row_gap(s.last_sig, s.h - 1 - foot, sig, s.h - 1 - foot) < 24 { foot += 1 }
+    let body = s.h - head - foot
+    if body < 8 { return .Still }
+    let best: i64 = std.i64.MAX
+    let shift: u64 = 0
+    let max_shift = body - std.num.max(4u64, body / 12)
+    for d in 1..max_shift + 1 {
+        let n = body - d
+        let step = std.num.max(1u64, n / 160)
+        let sum: i64 = 0
+        let c: i64 = 0
+        let y: u64 = 0
+        while y < n {
+            sum += row_gap(s.last_sig, head + d + y, sig, head + y)
+            c += 1
+            y += step
+        }
+        let avg = sum * 16 / std.num.max(c, 1i64)
+        if avg < best { best = avg; shift = d }
+    }
+    // Average difference allowed per row, across all bins.
+    if best > BINS.to_i64() * 16 * 12 { return .Lost }
+    // The joined picture ends where the last frame's body ended. Drop its footer once.
+    if foot > s.foot {
+        let extra = foot - s.foot
+        let keep = s.rows.len() - extra * s.w * 4
+        s.rows.truncate(keep)
+        s.foot = foot
+    } else if foot < s.foot {
+        // The footer was over-estimated from blank rows: those rows are content, so put them back.
+        let from = (s.h - s.foot) * s.w * 4
+        let to = (s.h - foot) * s.w * 4
+        s.rows.push_bytes(s.last.view_of()[from..to])
+        s.foot = foot
+    }
+    let end = (s.h - foot) * s.w * 4
+    s.rows.push_bytes(px.view_of()[end - shift * s.w * 4..end])
+    s.last = px.clone()
+    s.last_sig = move sig
+    .Added(shift)
+}
+
+pub fn Stitch.height(s: Stitch) -> u64 { s.rows.len() / std.num.max(1u64, s.w * 4) + s.foot }
+
+/// The whole picture, with the last frame's footer put back.
+pub fn Stitch.finish(s: Stitch) -> Vec<u8> {
+    let out = s.rows.clone()
+    if s.foot > 0 && s.started { out.push_bytes(s.last.view_of()[(s.h - s.foot) * s.w * 4..s.h * s.w * 4]) }
+    out
+}
+
+/// Swaps rows and columns, so horizontal scrolling can use the same joiner.
+pub fn transpose(px: Vec<u8>, w: u64, h: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(px.len(), 0)
+    for y in 0..h {
+        for x in 0..w {
+            let a = (y * w + x) * 4
+            let b = (x * h + y) * 4
+            for c in 0..4u64 { out[b + c] = px[a + c] }
+        }
+    }
+    out
+}

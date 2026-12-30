@@ -1,0 +1,278 @@
+/// A CoreGraphics canvas with a top-left origin. The editor preview and every export draw through
+/// it, so what you see is what is saved.
+namespace mac
+
+@derive(Copy, Eq, std.Json)
+pub struct Rgba { pub r: f64 = 0.0, pub g: f64 = 0.0, pub b: f64 = 0.0, pub a: f64 = 1.0 }
+
+pub fn rgb(hex: u32) -> Rgba {
+    Rgba { r: ((hex >> 16) & 255).to_f64() / 255.0, g: ((hex >> 8) & 255).to_f64() / 255.0, b: (hex & 255).to_f64() / 255.0 }
+}
+pub fn Rgba.fade(c: Rgba, a: f64) -> Rgba { Rgba { a: c.a * a, ..c } }
+pub fn Rgba.luma(c: Rgba) -> f64 { c.r * 0.299 + c.g * 0.587 + c.b * 0.114 }
+
+/// A decoded or captured picture, holding one reference to its `CGImage`.
+@derive(Copy, Eq) pub struct Pic { pub img: Obj, pub w: f64, pub h: f64 }
+
+pub fn Pic.of(img: Obj) -> Pic needs { Mac } { Pic { img, w: Mac.img_w(img).to_f64(), h: Mac.img_h(img).to_f64() } }
+pub fn Pic.free(p: Pic) needs { Mac } { Mac.img_release(p.img) }
+pub fn Pic.keep(p: Pic) -> Pic needs { Mac } { let _ = Mac.img_retain(p.img); p }
+
+pub fn Pic.crop(p: Pic, x: f64, y: f64, w: f64, h: f64) -> Option<Pic> needs { Mac } {
+    let x0 = std.f64.clamp(std.f64.round(x), 0.0, p.w)
+    let y0 = std.f64.clamp(std.f64.round(y), 0.0, p.h)
+    let x1 = std.f64.clamp(std.f64.round(x + w), 0.0, p.w)
+    let y1 = std.f64.clamp(std.f64.round(y + h), 0.0, p.h)
+    if x1 - x0 < 1.0 || y1 - y0 < 1.0 { return .None }
+    match Mac.img_crop(p.img, objc.CgRect.new(x0, y0, x1 - x0, y1 - y0)) { .Some(i) => .Some(Pic.of(i)), .None => .None }
+}
+
+@derive(Copy) pub struct Canvas { pub ctx: Obj, pub w: u64, pub h: u64, owned: bool = true }
+
+pub fn srgb() -> Obj needs { Mac } { Mac.cs_named(ns("kCGColorSpaceSRGB")) }
+
+/// A transparent RGBA8 canvas of `w` by `h` pixels.
+pub fn Canvas.new(w: f64, h: f64) -> Option<Canvas> needs { Mac } {
+    let pw = std.f64.clamp(std.f64.round(w), 1.0, 30000.0).to_u64()
+    let ph = std.f64.clamp(std.f64.round(h), 1.0, 60000.0).to_u64()
+    let cs = srgb()
+    defer Mac.cf_release(cs)
+    let .Some(ctx) = Mac.bitmap(.None, pw, ph, 8, pw * 4, cs, 1) else { return .None }
+    let c = Canvas { ctx, w: pw, h: ph }
+    c.flip()
+    .Some(c)
+}
+
+/// A canvas over a locked BGRA video buffer.
+pub fn Canvas.over(base: Obj, w: u64, h: u64, row: u64) -> Option<Canvas> needs { Mac } {
+    let cs = srgb()
+    defer Mac.cf_release(cs)
+    let .Some(ctx) = Mac.bitmap(.Some(base), w, h, 8, row, cs, 0x2002) else { return .None }
+    let c = Canvas { ctx, w, h, owned: false }
+    c.flip()
+    .Some(c)
+}
+
+priv fn Canvas.flip(c: Canvas) needs { Mac } {
+    Mac.translate(c.ctx, 0.0, c.h.to_f64())
+    Mac.scale(c.ctx, 1.0, -1.0)
+    Mac.quality(c.ctx, 3)
+    Mac.line_join(c.ctx, 1)
+    Mac.line_cap(c.ctx, 1)
+}
+
+pub fn Canvas.free(c: Canvas) needs { Mac } { Mac.ctx_release(c.ctx) }
+
+pub fn Canvas.pic(c: Canvas) -> Option<Pic> needs { Mac } {
+    match Mac.bitmap_image(c.ctx) { .Some(i) => .Some(Pic.of(i)), .None => .None }
+}
+
+/// The canvas pixels as RGBA bytes.
+pub fn Canvas.pixels(c: Canvas) -> Vec<u8> needs { Mac } {
+    let n = c.w * c.h * 4
+    let out: Vec<u8> = Vec.filled(n, 0)
+    if Mac.bitmap_data(c.ctx) is .Some(p) { let _ = Mac.memcpy_out(mut out, p, n) }
+    out
+}
+
+/// Copies RGBA `bytes` over the whole canvas.
+pub fn Canvas.load(c: Canvas, bytes: [u8]) needs { Mac } {
+    let n = c.w * c.h * 4
+    if bytes.len() < n { return }
+    if Mac.bitmap_data(c.ctx) is .Some(p) { let _ = Mac.memcpy_in(p, bytes, n) }
+}
+
+pub fn Pic.pixels(p: Pic) -> Vec<u8> needs { Mac } {
+    match Canvas.new(p.w, p.h) {
+        .Some(c) => { c.image(p, 0.0, 0.0, p.w, p.h); let v = c.pixels(); c.free(); v }
+        .None => []
+    }
+}
+
+pub fn from_pixels(w: u64, h: u64, bytes: [u8]) -> Option<Pic> needs { Mac } {
+    let .Some(c) = Canvas.new(w.to_f64(), h.to_f64()) else { return .None }
+    c.load(bytes)
+    let p = c.pic()
+    c.free()
+    p
+}
+
+pub fn Canvas.ink(c: Canvas, k: Rgba) needs { Mac } {
+    Mac.fill_color(c.ctx, k.r, k.g, k.b, k.a)
+    Mac.stroke_color(c.ctx, k.r, k.g, k.b, k.a)
+}
+
+pub fn Canvas.image(c: Canvas, p: Pic, x: f64, y: f64, w: f64, h: f64) needs { Mac } {
+    Mac.save(c.ctx)
+    Mac.translate(c.ctx, x, y + h)
+    Mac.scale(c.ctx, 1.0, -1.0)
+    Mac.draw_image(c.ctx, objc.CgRect.new(0.0, 0.0, w, h), p.img)
+    Mac.restore(c.ctx)
+}
+
+pub fn Canvas.fill_rect(c: Canvas, x: f64, y: f64, w: f64, h: f64, k: Rgba) needs { Mac } {
+    c.ink(k)
+    Mac.begin(c.ctx)
+    Mac.add_rect(c.ctx, objc.CgRect.new(x, y, w, h))
+    Mac.fill(c.ctx)
+}
+
+/// Adds a rounded rectangle to the current path. The radius is limited to half the short side.
+pub fn Canvas.round_path(c: Canvas, x: f64, y: f64, w: f64, h: f64, radius: f64) needs { Mac } {
+    let r = std.f64.max(0.0, std.f64.min(radius, std.f64.min(w, h) / 2.0))
+    if r < 0.5 { Mac.add_rect(c.ctx, objc.CgRect.new(x, y, w, h)); return }
+    // Bezier handles for a circular corner.
+    let k = r * 0.44771525
+    Mac.move_to(c.ctx, x + r, y)
+    Mac.line_to(c.ctx, x + w - r, y)
+    Mac.curve_to(c.ctx, x + w - k, y, x + w, y + k, x + w, y + r)
+    Mac.line_to(c.ctx, x + w, y + h - r)
+    Mac.curve_to(c.ctx, x + w, y + h - k, x + w - k, y + h, x + w - r, y + h)
+    Mac.line_to(c.ctx, x + r, y + h)
+    Mac.curve_to(c.ctx, x + k, y + h, x, y + h - k, x, y + h - r)
+    Mac.line_to(c.ctx, x, y + r)
+    Mac.curve_to(c.ctx, x, y + k, x + k, y, x + r, y)
+    Mac.close(c.ctx)
+}
+
+pub fn Canvas.fill_round(c: Canvas, x: f64, y: f64, w: f64, h: f64, r: f64, k: Rgba) needs { Mac } {
+    c.ink(k)
+    Mac.begin(c.ctx)
+    c.round_path(x, y, w, h, r)
+    Mac.fill(c.ctx)
+}
+
+/// A linear gradient across the rect at `angle` degrees (0 runs left to right, 90 top to bottom).
+pub fn Canvas.gradient(c: Canvas, x: f64, y: f64, w: f64, h: f64, stops: [Rgba], angle: f64) needs { Mac } {
+    if stops.len() == 0 { return }
+    let comps: Vec<f64> = []
+    let locs: Vec<f64> = []
+    let last = std.f64.max(1.0, (stops.len() - 1).to_f64())
+    for i in 0..stops.len() {
+        let s = stops[i]
+        comps.push(s.r)
+        comps.push(s.g)
+        comps.push(s.b)
+        comps.push(s.a)
+        locs.push(i.to_f64() / last)
+    }
+    let cs = srgb()
+    let g = Mac.gradient(cs, comps, locs, stops.len())
+    let (sn, cn) = std.f64.sin_cos(angle * 3.141592653589793 / 180.0)
+    let half = (std.f64.abs(cn) * w + std.f64.abs(sn) * h) / 2.0
+    let mx = x + w / 2.0
+    let my = y + h / 2.0
+    Mac.save(c.ctx)
+    Mac.begin(c.ctx)
+    Mac.add_rect(c.ctx, objc.CgRect.new(x, y, w, h))
+    Mac.clip(c.ctx)
+    Mac.draw_linear(c.ctx, g, objc.CgPoint.new(mx - cn * half, my - sn * half), objc.CgPoint.new(mx + cn * half, my + sn * half), 3)
+    Mac.restore(c.ctx)
+    Mac.gradient_release(g)
+    Mac.cf_release(cs)
+}
+
+/// Shadows drawn after this use `blur` and fall `dy` pixels down. `blur: 0` turns them off.
+pub fn Canvas.shadow(c: Canvas, blur: f64, dy: f64, k: Rgba) needs { Mac } {
+    if blur <= 0.0 { Mac.shadow(c.ctx, objc.CgSize.new(0.0, 0.0), 0.0, .None); return }
+    let col = Mac.color_srgb(k.r, k.g, k.b, k.a)
+    // Shadow offsets ignore the flipped transform, so down is negative.
+    Mac.shadow(c.ctx, objc.CgSize.new(0.0, -dy), blur, .Some(col))
+    Mac.color_release(col)
+}
+
+@derive(Copy, Eq, std.Json) pub enum Face { System, Bold, Mono, Serif, Rounded, Marker, Condensed }
+
+priv fn font(f: Face, size: f64) -> Obj needs { Mac } {
+    let c = cls("NSFont")
+    let named = match f {
+        .Serif => "Georgia-Bold"
+        .Rounded => "ArialRoundedMTBold"
+        .Marker => "MarkerFelt-Wide"
+        .Condensed => "HelveticaNeue-CondensedBold"
+        _ => ""
+    }
+    if named.len() > 0 { if Mac.font_named(c, ns(named), size) is .Some(x) { return x } }
+    match f {
+        .Mono => Mac.font_mono(c, size, 0.23)
+        .System => Mac.font_system(c, size, 0.0)
+        _ => Mac.font_system(c, size, 0.56)
+    }
+}
+
+priv fn line(s: str, f: Face, size: f64, k: Rgba) -> Obj needs { Mac } {
+    let d = dict()
+    let col = Mac.color_srgb(k.r, k.g, k.b, k.a)
+    Mac.put(d, font(f, size), ns("NSFont"))
+    Mac.put(d, col, ns("CTForegroundColor"))
+    let a = Mac.attr_string(Mac.alloc(cls("NSAttributedString")), ns(s), d)
+    let l = Mac.ct_line(a)
+    Mac.release(a)
+    Mac.color_release(col)
+    l
+}
+
+@derive(Copy) pub struct Extent { pub w: f64, pub ascent: f64, pub descent: f64 }
+
+pub fn measure(s: str, f: Face, size: f64) -> Extent needs { Mac } {
+    let l = line(s, f, size, Rgba {})
+    let asc: f64 = 0.0
+    let desc: f64 = 0.0
+    let lead: f64 = 0.0
+    let w = Mac.ct_width(l, mut asc, mut desc, mut lead)
+    Mac.cf_release(l)
+    Extent { w, ascent: asc, descent: desc }
+}
+
+/// Draws one line of text with its top-left corner at `x`, `y`.
+pub fn Canvas.text(c: Canvas, s: str, x: f64, y: f64, f: Face, size: f64, k: Rgba) needs { Mac } {
+    let l = line(s, f, size, k)
+    let asc: f64 = 0.0
+    let desc: f64 = 0.0
+    let lead: f64 = 0.0
+    let _ = Mac.ct_width(l, mut asc, mut desc, mut lead)
+    Mac.text_matrix(c.ctx, Affine { d: -1.0 })
+    Mac.text_pos(c.ctx, x, y + asc)
+    Mac.ct_draw(l, c.ctx)
+    Mac.cf_release(l)
+}
+
+/// Strokes the outlines of one line of text with the current ink and line width.
+pub fn Canvas.outline(c: Canvas, s: str, x: f64, y: f64, f: Face, size: f64) needs { Mac } {
+    let d = dict()
+    Mac.put(d, font(f, size), ns("NSFont"))
+    Mac.put(d, yes(), ns("CTForegroundColorFromContext"))
+    let a = Mac.attr_string(Mac.alloc(cls("NSAttributedString")), ns(s), d)
+    let l = Mac.ct_line(a)
+    Mac.release(a)
+    let e = measure(s, f, size)
+    Mac.text_matrix(c.ctx, Affine { d: -1.0 })
+    Mac.text_pos(c.ctx, x, y + e.ascent)
+    Mac.ct_draw(l, c.ctx)
+    Mac.cf_release(l)
+}
+
+/// Turns premultiplied pixels into the straight alpha that `ui` images expect.
+pub fn straight(mut px: Vec<u8>) {
+    let i: u64 = 0
+    let n = px.len()
+    while i + 3 < n {
+        let a = px[i + 3].to_u64()
+        if a > 0 && a < 255 {
+            px[i] = std.num.min(255u64, px[i].to_u64() * 255 / a).to_u8()
+            px[i + 1] = std.num.min(255u64, px[i + 1].to_u64() * 255 / a).to_u8()
+            px[i + 2] = std.num.min(255u64, px[i + 2].to_u64() * 255 / a).to_u8()
+        }
+        i += 4
+    }
+}
+
+/// `p` drawn to fit inside `max` pixels a side, for thumbnails.
+pub fn Pic.fit(p: Pic, max: f64) -> Option<Pic> needs { Mac } {
+    let k = std.f64.min(1.0, max / std.f64.max(1.0, std.f64.max(p.w, p.h)))
+    let .Some(c) = Canvas.new(p.w * k, p.h * k) else { return .None }
+    c.image(p, 0.0, 0.0, c.w.to_f64(), c.h.to_f64())
+    let q = c.pic()
+    c.free()
+    q
+}

@@ -1,0 +1,75 @@
+/// The Objective-C methods Nottam implements, written in Blood. Each only posts a `Note` to the UI
+/// loop: they can run on any thread and touch no app state.
+namespace mac
+
+@c_fn("nottam_menu")
+pub fn on_menu(this: std.ffi.Ptr<u8>, cmd: objc.ObjcSel, sender: Option<Obj>) {
+    provide { Mac } { if sender is .Some(i) { send(Note { kind: MENU, a: Mac.tag(i) }) } }
+}
+
+@c_fn("nottam_url")
+pub fn on_url(this: std.ffi.Ptr<u8>, cmd: objc.ObjcSel, event: Option<Obj>, reply_to: Option<Obj>) {
+    provide { Mac } {
+        if event is .Some(e) {
+            // keyDirectObject, '----'
+            if Mac.ae_param(e, 0x2d2d2d2d) is .Some(d) {
+                if Mac.string_value(d) is .Some(s) { send(Note { kind: URL, a: Mac.retain(s).bits() }) }
+            }
+        }
+    }
+}
+
+/// Opening Nottam again while it runs, from Finder or Spotlight.
+@c_fn("nottam_reopen")
+pub fn on_reopen(this: std.ffi.Ptr<u8>, cmd: objc.ObjcSel, event: Option<Obj>, reply_to: Option<Obj>) {
+    provide { Mac } { send(Note { kind: REOPEN }) }
+}
+
+@c_fn("nottam_drag_mask")
+pub fn on_drag_mask(this: std.ffi.Ptr<u8>, cmd: objc.ObjcSel, session: Option<Obj>, ctx: i64) -> u64 { 1 }
+
+@c_fn("nottam_drop_op")
+pub fn on_drop_op(this: std.ffi.Ptr<u8>, cmd: objc.ObjcSel, info: Option<Obj>) -> u64 { 1 }
+
+@c_fn("nottam_drop")
+pub fn on_drop(this: std.ffi.Ptr<u8>, cmd: objc.ObjcSel, info: Option<Obj>) -> bool {
+    provide { Mac } {
+        if info is .Some(i) {
+            if Mac.pb_string(Mac.drag_pasteboard(i), ns("public.file-url")) is .Some(s) {
+                if Mac.url(cls("NSURL"), s) is .Some(u) {
+                    if Mac.url_path(u) is .Some(p) {
+                        send(Note { kind: DROP, a: Mac.retain(p).bits() })
+                        return true
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+@c_fn("nottam_rec_done")
+pub fn on_rec_done(this: std.ffi.Ptr<u8>, cmd: objc.ObjcSel, output: Option<Obj>) {
+    provide { Mac } { send(Note { kind: REC_DONE }) }
+}
+
+@c_fn("nottam_rec_fail")
+pub fn on_rec_fail(this: std.ffi.Ptr<u8>, cmd: objc.ObjcSel, output: Option<Obj>, error: Option<Obj>) {
+    provide { Mac } {
+        let msg: i64 = match error { .Some(e) => Mac.retain(Mac.error_text(e)).bits(), .None => 0 }
+        send(Note { kind: REC_FAIL, a: msg })
+    }
+}
+
+/// Registers `NottamTarget`, the one object that receives menu, URL, drag and recording callbacks.
+pub fn target() -> Obj needs { Mac } {
+    let c = Mac.alloc_pair(cls("NSObject"), c"NottamTarget", 0)
+    let _ = Mac.add1(c, sel("menu:"), Mac.cb_menu(), c"v@:@")
+    let _ = Mac.add2(c, sel("url:reply:"), Mac.cb_url(), c"v@:@@")
+    let _ = Mac.add2(c, sel("reopen:reply:"), Mac.cb_reopen(), c"v@:@@")
+    let _ = Mac.add_mask(c, sel("draggingSession:sourceOperationMaskForDraggingContext:"), Mac.cb_drag_mask(), c"Q@:@q")
+    let _ = Mac.add1(c, sel("recordingOutputDidFinishRecording:"), Mac.cb_rec_done(), c"v@:@")
+    let _ = Mac.add2(c, sel("recordingOutput:didFailWithError:"), Mac.cb_rec_fail(), c"v@:@@")
+    Mac.reg_pair(c)
+    Mac.init(Mac.alloc(c))
+}

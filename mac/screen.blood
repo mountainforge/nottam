@@ -1,0 +1,165 @@
+/// Displays, windows and still captures. All rectangles are in points with a top-left origin that
+/// spans every display, the way CoreGraphics counts them.
+namespace mac
+
+@derive(Copy, Eq, std.Json, Show)
+pub struct Box4 { pub x: f64 = 0.0, pub y: f64 = 0.0, pub w: f64 = 0.0, pub h: f64 = 0.0 }
+
+@derive(Copy)
+pub struct Display { pub id: u32, pub area: Box4, pub visible: Box4, pub scale: f64 }
+
+pub struct WinInfo { pub id: u32, pub area: Box4, pub owner: str, pub title: str, pub pid: i32 }
+
+/// Height of the primary display, which AppKit's bottom-left coordinates hang from.
+pub fn primary_height() -> f64 needs { Mac } {
+    let s = Mac.screens(cls("NSScreen"))
+    if Mac.count(s) == 0 { return 0.0 }
+    Mac.frame(Mac.at(s, 0)).size.height
+}
+
+priv fn flipped(r: objc.CgRect, h: f64) -> Box4 {
+    Box4 { x: r.origin.x, y: h - r.origin.y - r.size.height, w: r.size.width, h: r.size.height }
+}
+
+pub fn displays() -> Vec<Display> needs { Mac } {
+    let s = Mac.screens(cls("NSScreen"))
+    let h = primary_height()
+    let out: Vec<Display> = []
+    for i in 0..Mac.count(s) {
+        let one = Mac.at(s, i)
+        let id = match Mac.get(Mac.device_description(one), ns("NSScreenNumber")) { .Some(n) => Mac.long_value(n).to_u32(), .None => 0 }
+        out.push(Display { id, area: flipped(Mac.frame(one), h), visible: flipped(Mac.visible_frame(one), h), scale: Mac.backing_scale(one) })
+    }
+    out
+}
+
+pub fn mouse() -> (f64, f64) needs { Mac } {
+    let p = Mac.mouse_location(cls("NSEvent"))
+    (p.x, primary_height() - p.y)
+}
+
+/// The display under the pointer.
+pub fn display_at(x: f64, y: f64) -> Display needs { Mac } {
+    let all = displays()
+    for d in all {
+        if x >= d.area.x && x < d.area.x + d.area.w && y >= d.area.y && y < d.area.y + d.area.h { return d }
+    }
+    if all.len() > 0 { all[0] } else { Display { id: 1, area: Box4 { w: 1440.0, h: 900.0 }, visible: Box4 { w: 1440.0, h: 900.0 }, scale: 2.0 } }
+}
+
+priv fn number(d: Obj, key: str) -> i64 needs { Mac } { match Mac.get(d, ns(key)) { .Some(n) => Mac.long_value(n), .None => 0 } }
+
+/// Ordinary windows of other apps, front to back.
+pub fn windows() -> Vec<WinInfo> needs { Mac } {
+    let out: Vec<WinInfo> = []
+    let .Some(list) = Mac.window_list(17, 0) else { return out }
+    let own = Mac.getpid()
+    for i in 0..Mac.count(list) {
+        let d = Mac.at(list, i)
+        let pid = number(d, "kCGWindowOwnerPID").to_i32()
+        if number(d, "kCGWindowLayer") != 0 || pid == own { continue }
+        let r = objc.CgRect.zero()
+        let ok = match Mac.get(d, ns("kCGWindowBounds")) { .Some(b) => Mac.rect_from(b, mut r), .None => false }
+        if !ok || r.size.width < 40.0 || r.size.height < 40.0 { continue }
+        out.push(WinInfo {
+            id: number(d, "kCGWindowNumber").to_u32()
+            area: Box4 { x: r.origin.x, y: r.origin.y, w: r.size.width, h: r.size.height }
+            owner: text(Mac.get(d, ns("kCGWindowOwnerName")))
+            title: text(Mac.get(d, ns("kCGWindowName")))
+            pid
+        })
+    }
+    Mac.cf_release(list)
+    out
+}
+
+/// The current `SCShareableContent`, or nothing without Screen Recording permission. Release it.
+pub fn content() -> Option<Obj> needs { Mac, objc.BlockRuntime } {
+    let w = Wait.new()
+    let fd = w.wr
+    let b = Mac.done2() { c, e => { reply(fd, c) } }
+    Mac.sc_content(cls("SCShareableContent"), false, true, b)
+    let got = w.take(5000)
+    objc.block_release(move b)
+    Obj.from_bits(got)
+}
+
+pub fn find_display(c: Obj, id: u32) -> Option<Obj> needs { Mac } {
+    let l = Mac.sc_displays(c)
+    for i in 0..Mac.count(l) { if Mac.sc_display_id(Mac.at(l, i)) == id { return .Some(Mac.at(l, i)) } }
+    if Mac.count(l) > 0 { .Some(Mac.at(l, 0)) } else { .None }
+}
+
+const ICON_LAYER: i64 = -2147483603
+
+/// What a capture leaves out: Nottam's own chrome by window number, and optionally desktop icons.
+pub fn hidden_windows(c: Obj, own: [i64], icons: bool) -> Obj needs { Mac } {
+    let out = array()
+    let l = Mac.app_windows(c)
+    for i in 0..Mac.count(l) {
+        let w = Mac.at(l, i)
+        let id = Mac.sc_window_id(w).to_i64()
+        let drop = icons && Mac.sc_window_layer(w) == ICON_LAYER
+        for n in own { if n == id { drop = true } }
+        if drop { Mac.push(out, w) }
+    }
+    out
+}
+
+priv fn take(filter: Obj, conf: Obj) -> Option<Pic> needs { Mac, objc.BlockRuntime } {
+    let w = Wait.new()
+    let fd = w.wr
+    let b = Mac.done2() { c, e => { reply(fd, c) } }
+    Mac.sc_shot(cls("SCScreenshotManager"), filter, conf, b)
+    let got = w.take(8000)
+    objc.block_release(move b)
+    Mac.release(filter)
+    Mac.release(conf)
+    match Obj.from_bits(got) { .Some(i) => .Some(Pic.of(i)), .None => .None }
+}
+
+priv fn config(w: f64, h: f64, cursor: bool) -> Obj needs { Mac } {
+    let conf = make("SCStreamConfiguration")
+    Mac.sc_width(conf, std.f64.round(w).to_u64())
+    Mac.sc_height(conf, std.f64.round(h).to_u64())
+    Mac.sc_cursor(conf, cursor)
+    Mac.sc_resolution(conf, 1)
+    Mac.sc_space(conf, ns("kCGColorSpaceSRGB"))
+    conf
+}
+
+/// Captures one whole display at full resolution.
+pub fn shoot_display(c: Obj, d: Display, own: [i64], cursor: bool, icons: bool) -> Option<Pic> needs { Mac, objc.BlockRuntime } {
+    let .Some(sd) = find_display(c, d.id) else { return .None }
+    let f = Mac.sc_filter(Mac.alloc(cls("SCContentFilter")), sd, hidden_windows(c, own, icons))
+    take(f, config(d.area.w * d.scale, d.area.h * d.scale, cursor))
+}
+
+/// Captures the wallpaper alone, with no windows or icons on it.
+pub fn shoot_wallpaper(c: Obj, d: Display) -> Option<Pic> needs { Mac, objc.BlockRuntime } {
+    let .Some(sd) = find_display(c, d.id) else { return .None }
+    let keep = array()
+    let l = Mac.app_windows(c)
+    for i in 0..Mac.count(l) {
+        let w = Mac.at(l, i)
+        if Mac.sc_window_layer(w) < ICON_LAYER { Mac.push(keep, w) }
+    }
+    let f = Mac.sc_filter_only(Mac.alloc(cls("SCContentFilter")), sd, keep)
+    take(f, config(d.area.w * d.scale, d.area.h * d.scale, false))
+}
+
+/// Captures one window on a transparent background, even where other windows cover it.
+pub fn shoot_window(c: Obj, id: u32, shadow: bool) -> Option<Pic> needs { Mac, objc.BlockRuntime } {
+    let l = Mac.app_windows(c)
+    for i in 0..Mac.count(l) {
+        let w = Mac.at(l, i)
+        if Mac.sc_window_id(w) != id { continue }
+        let f = Mac.sc_filter_window(Mac.alloc(cls("SCContentFilter")), w)
+        let r = Mac.sc_rect(f)
+        let k = Mac.sc_scale(f).to_f64()
+        let conf = config(r.size.width * k, r.size.height * k, false)
+        Mac.sc_no_shadow(conf, !shadow)
+        return take(f, conf)
+    }
+    .None
+}

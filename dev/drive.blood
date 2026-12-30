@@ -1,0 +1,444 @@
+/// Uses the app the way a person would, with mouse and key events posted inside this process.
+/// `blood build dev.drive.main -o build/drive && ./build/drive <picture> <folder>`
+namespace dev.drive
+
+shareable extern service Post {
+    @objc("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:") fn mouse(c: objc.ObjcClass, kind: u64, move at: objc.CgPoint, flags: u64, time: f64, win: i64, ctx: Option<mac.Obj>, n: i64, clicks: i64, pressure: f32) -> mac.Obj
+    @objc("keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:") fn key(c: objc.ObjcClass, kind: u64, move at: objc.CgPoint, flags: u64, time: f64, win: i64, ctx: Option<mac.Obj>, chars: mac.Obj, plain: mac.Obj, again: bool, code: u16) -> mac.Obj
+    @objc("postEvent:atStart:") fn post(a: mac.Obj, e: mac.Obj, first: bool)
+    @objc("locationInWindow") fn spot(e: mac.Obj) -> objc.CgPoint
+    @objc("frame") fn frame(w: mac.Obj) -> objc.CgRect
+}
+
+struct Rig { r: ui.app.Runner<app.Win, app.Msg>, a: app.App, d: mac.Display, bad: u64 = 0, fix: [f64; 3] = [1.0, 0.0, 0.0] }
+
+fn Rig.turn(mut g: Rig, n: u64) needs { mac.Mac, objc.BlockRuntime, std.sys.Host, ui.WindowHost, ui.desktop.Host } {
+    for _ in 0..n {
+        let ph = mac.primary_height()
+        g.r.wake_now()
+        dev.spare.settle(mut g.a, g.d)
+        let _ = g.r.next(mut g.a, { s, mut sh => s.windows(ph, mut sh) }, { w, s, mut v => s.draw(w, mut v) }, { mut s, move m, mut c => s.on(move m, mut c) })
+        g.a.sync(mut g.r)
+        dev.spare.settle(mut g.a, g.d)
+        // About one screen refresh, so windows settle the way they do for a person.
+        std.sys.Clock.sleep(std.time.millis(16))
+    }
+}
+
+/// Posts a mouse event at `x`, `y` points from the window's top left. 1 press, 2 release, 5 move, 6 drag.
+/// While the screen is locked macOS draws everything smaller about the screen's centre and moves
+/// posted events to match, so the point is corrected by `fix` (scale, then x and y offsets).
+fn Rig.mouse(mut g: Rig, w: app.Win, kind: u64, x: f64, y: f64) needs { Post, mac.Mac, objc.BlockRuntime, std.sys.Host, ui.WindowHost, ui.desktop.Host } {
+    let .Some(o) = mac.window(app.title(w)) else { std.sys.Stdio.eprintln("no window ${app.title(w)}"); g.bad += 1; return }
+    let up = Post.frame(o).size.height - y
+    let at = objc.CgPoint.new((x - g.fix[1]) / g.fix[0], (up - g.fix[2]) / g.fix[0])
+    Post.post(mac.app(), Post.mouse(mac.cls("NSEvent"), kind, move at, 0, 0.0, mac.Mac.window_number(o), .None, 0, 1, 1.0), false)
+    g.turn(2)
+}
+
+/// Where the last pointer move arrived, from the window's bottom left.
+fn landed() -> Option<(f64, f64)> needs { Post, mac.Mac } {
+    let .Some(e) = mac.Mac.current_event(mac.app()) else { return .None }
+    if mac.Mac.event_type(e) != 5 { return .None }
+    let q = Post.spot(e)
+    .Some((q.x, q.y))
+}
+
+/// Moves the pointer to `x`, `y`, first working out `fix` from where macOS says two moves arrived.
+fn Rig.point(mut g: Rig, w: app.Win, x: f64, y: f64) needs { Post, mac.Mac, objc.BlockRuntime, std.sys.Host, ui.WindowHost, ui.desktop.Host } {
+    let .Some(o) = mac.window(app.title(w)) else { std.sys.Stdio.eprintln("no window ${app.title(w)}"); g.bad += 1; return }
+    let h = Post.frame(o).size.height
+    for _ in 0..8u64 {
+        g.fix = [1.0, 0.0, 0.0]
+        g.mouse(w, 5, 0.0, h)
+        let a = landed()
+        g.mouse(w, 5, 100.0, h)
+        let b = landed()
+        if a is .Some((ax, ay)) { if b is .Some((bx, _)) { if bx > ax { g.fix = [(bx - ax) / 100.0, ax, ay] } } }
+        g.mouse(w, 5, x, y)
+        if landed() is .Some((cx, cy)) { if std.f64.abs(cx - x) < 0.5 && std.f64.abs(h - cy - y) < 0.5 { return } }
+    }
+    std.sys.Stdio.eprintln("pointer never settled at $x, $y")
+    g.bad += 1
+}
+
+fn Rig.click(mut g: Rig, w: app.Win, x: f64, y: f64) needs { Post, mac.Mac, objc.BlockRuntime, std.sys.Host, ui.WindowHost, ui.desktop.Host } {
+    g.point(w, x, y)
+    g.mouse(w, 1, x, y)
+    g.mouse(w, 2, x, y)
+}
+
+fn Rig.drag(mut g: Rig, w: app.Win, x: f64, y: f64, x2: f64, y2: f64) needs { Post, mac.Mac, objc.BlockRuntime, std.sys.Host, ui.WindowHost, ui.desktop.Host } {
+    g.point(w, x, y)
+    g.mouse(w, 1, x, y)
+    for i in 1..5u64 { let f = i.to_f64() / 4.0; g.mouse(w, 6, x + (x2 - x) * f, y + (y2 - y) * f) }
+    g.mouse(w, 2, x2, y2)
+}
+
+fn Rig.key(mut g: Rig, w: app.Win, chars: str, code: u16, flags: u64) needs { Post, mac.Mac, objc.BlockRuntime, std.sys.Host, ui.WindowHost, ui.desktop.Host } {
+    let .Some(o) = mac.window(app.title(w)) else { g.bad += 1; return }
+    for kind in [10u64, 11u64] {
+        Post.post(mac.app(), Post.key(mac.cls("NSEvent"), kind, objc.CgPoint.new(0.0, 0.0), flags, 0.0, mac.Mac.window_number(o), .None, mac.ns(chars), mac.ns(chars), false, code), false)
+        g.turn(2)
+    }
+}
+
+/// Slides along a toolbar from `x0` to `x1` until the hint starts with `name`; answers where.
+fn Rig.find(mut g: Rig, w: app.Win, name: str, x0: f64, x1: f64, y: f64) -> f64 needs { Post, mac.Mac, objc.BlockRuntime, std.sys.Host, ui.WindowHost, ui.desktop.Host } {
+    g.point(w, x0, y)
+    let x = x0
+    while x < x1 {
+        g.mouse(w, 5, x, y)
+        if g.a.tip.starts_with(name) { return x + 4.0 }
+        x += 8.0
+    }
+    g.expect(false, "a button called $name")
+    x0
+}
+
+fn Rig.shot(mut g: Rig, w: app.Win, path: str) needs { mac.Mac, objc.BlockRuntime, std.sys.Host, ui.WindowHost, ui.desktop.Host } {
+    g.r.invalidate_all()
+    g.turn(4)
+    let _ = g.r.with_window(w) { mut v => if !v.screenshot(path) { std.sys.Stdio.eprintln("no picture at $path") } }
+}
+
+fn Rig.expect(mut g: Rig, ok: bool, what: str) needs { std.sys.Host } {
+    std.sys.Stdio.eprintln("${if ok { "ok  " } else { "FAIL" }} $what")
+    if !ok { g.bad += 1 }
+}
+
+/// The camera's frame follows the selection, and recording waits for its picture.
+fn camera_check(mut g: Rig, d: mac.Display) needs { Post, mac.Mac, objc.BlockRuntime, std.sys.Host, ui.WindowHost, ui.desktop.Host } {
+    g.a.set.camera = true
+    g.a.set.cam_corner = .BottomRight
+    g.a.shade = .Some(app.Shade { mode: .Record, shots: [app.Shot { d, pic: .None }], wins: [] })
+    g.turn(20)
+    g.expect(g.r.is_open(.Camera), "the camera shows while choosing what to record")
+    g.shot(.Camera, "${std.os.args()[1]}/camera.png")
+    for r in [mac.Box4 { x: 300.0, y: 200.0, w: 700.0, h: 500.0 }, mac.Box4 { x: 100.0, y: 100.0, w: 250.0, h: 200.0 }] {
+        if g.a.shade is .Some(z) { let _ = z }
+        g.a.shade = .Some(app.Shade { mode: .Record, shots: [app.Shot { d, pic: .None }], wins: [], set: true, sel: r })
+        g.r.invalidate_all()
+        g.turn(8)
+        let z = std.f64.round(std.f64.min(180.0, r.h * 0.6))
+        if mac.window(app.title(.Camera)) is .Some(o) {
+            let f = Post.frame(o)
+            let x = d.area.x + r.x + r.w - z - 20.0
+            let y = mac.primary_height() - (d.area.y + r.y + r.h - 20.0)
+            g.expect(std.f64.abs(f.origin.x - x) < 1.0 && std.f64.abs(f.origin.y - y) < 1.0 && std.f64.abs(f.size.width - z) < 1.0, "the camera sits in the corner of the selection (${f.origin.x}, ${f.origin.y}, ${f.size.width}; wanted $x, $y, $z)")
+        } else { g.expect(false, "the camera window exists") }
+    }
+    g.a.shade = .None
+    g.a.count = .Some(app.Count { d, until: g.a.now, then: .Record(mac.Box4 { x: 300.0, y: 200.0, w: 700.0, h: 500.0 }) })
+    g.turn(20)
+    g.expect(g.a.count is .Some(_) && g.a.rec is .None && g.r.is_open(.Camera), "recording waits for the camera")
+    g.a.count = .None
+    g.a.set.camera = false
+    g.turn(5)
+    g.expect(!g.r.is_open(.Camera), "the camera goes away with the recording")
+}
+
+fn there(dir: str, n: str) -> bool needs { std.sys.Host } { std.sys.Fs.exists("$dir/Captures/$n") catch { _ => false } }
+
+/// Old captures go, new and open ones stay, and a second look within the hour does nothing.
+fn sweep_check(mut g: Rig, dir: str) needs { mac.Mac, std.sys.Host } {
+    let now = app.seconds()
+    let day: i64 = 86400
+    for n in ["old.png", "old.mp4", "old.json", "new.png", "open.png"] { std.sys.write_text("$dir/Captures/$n", "x") catch { _ => () } }
+    for n in ["old.png", "new.png"] { std.sys.write_text("$dir/Drag/$n", "x") catch { _ => () } }
+    std.sys.Fs.set_times("$dir/Drag/old.png", .Omit, .At { value: std.time.Timestamp { ns: (now - 11 * day) * 1_000_000_000 } }) catch { _ => () }
+    let kept = g.a.hist.items.len()
+    g.a.hist.items.push(core.Item { id: 9101, path: "$dir/Captures/old.png", at: now - 11 * day })
+    g.a.hist.items.push(core.Item { id: 9102, kind: .Video, path: "$dir/Captures/old.mp4", track: "$dir/Captures/old.json", at: now - 11 * day })
+    g.a.hist.items.push(core.Item { id: 9103, path: "$dir/Captures/new.png", at: now - 9 * day })
+    g.a.hist.items.push(core.Item { id: 9104, path: "$dir/Captures/open.png", at: now - 11 * day })
+    g.a.cards.push(app.Card { item: core.Item { id: 9104 }, born: 0 })
+    g.a.sweep()
+    g.expect(there(dir, "old.png") && g.a.hist.items.len() == kept + 4, "no cleanup within an hour of the last one")
+    std.sys.write_text("$dir/last-cleanup", "${now - 3601}") catch { _ => () }
+    g.a.sweep()
+    g.expect(!there(dir, "old.png") && !there(dir, "old.mp4") && !there(dir, "old.json"), "captures over 10 days old are deleted with their files")
+    g.expect(there(dir, "new.png") && there(dir, "open.png") && g.a.hist.items.len() == kept + 2, "newer captures and open ones stay")
+    g.expect(!there(dir, "../Drag/old.png") && there(dir, "../Drag/new.png"), "old drag copies go too")
+    g.a.drop_card(9104)
+    g.a.set.max_age = 0
+    std.sys.write_text("$dir/last-cleanup", "0") catch { _ => () }
+    g.a.sweep()
+    g.expect(there(dir, "open.png"), "Never keeps everything")
+    g.a.set.max_age = 10
+    g.a.sweep()
+    g.expect(!there(dir, "open.png") && there(dir, "new.png"), "a capture goes once it is closed")
+    g.a.erase(9103)
+}
+
+fn zooms(g: Rig) -> Vec<core.Zoom> { match g.a.studio { .Some(z) => z.look.zooms.clone(), .None => [] } }
+
+fn show(l: Vec<core.Zoom>) -> str {
+    let s = ""
+    for z in l { s.push("${std.f64.round(z.from * 100.0) / 100.0}-${std.f64.round(z.to * 100.0) / 100.0} ") }
+    s
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { Post, mac.Mac, objc.BlockSys, objc.DarwinBlockRuntime, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
+        let pool = mac.Mac.pool_push()
+        mac.open_notes()
+        let args = std.os.args()
+        if args.len() < 2 { return 2 }
+        let g = Rig { r: ui.app.Runner.open<app.Win, app.Msg>(), a: app.start("${args[1]}/data"), d: dev.spare.display() }
+        g.r.set_quit_policy(.Explicit)
+        g.a.set.sound = false
+        g.a.open_path(args[0])
+        g.turn(60)
+        let id = g.a.editors[0].id
+        let w: app.Win = .Editor(id)
+
+        let shapes = g.find(w, "Shapes", 90.0, 760.0, 26.0)
+        g.click(w, shapes, 26.0)
+        g.turn(3)
+        g.expect(g.a.pop is .Some(_), "the arrow opens the group's menu")
+        g.shot(w, "${args[1]}/group.png")
+        // The first line sits under the button, inside the menu's border.
+        g.click(w, shapes, 26.0 + 15.0 + 7.0 + 8.0 + 15.0 + 32.0)
+        g.expect(g.a.editors[0].tool == .Filled && g.a.pop is .None, "choosing from the menu picks the tool and closes it")
+        g.click(w, shapes, 26.0)
+        g.turn(3)
+        g.click(w, 600.0, 500.0)
+        g.expect(g.a.pop is .None && g.a.editors[0].doc.marks.len() == 0, "clicking elsewhere only closes the menu")
+        g.key(w, "r", 15, 0)
+        g.expect(g.a.editors[0].tool == .Box && g.a.editors[0].recent[0] == .Box, "a letter picks a tool, and its group remembers it")
+        g.drag(w, 200.0, 250.0, 340.0, 330.0)
+        g.expect(g.a.editors[0].doc.marks.len() == 1, "dragging draws a rectangle")
+        if g.a.editors[0].doc.marks.len() == 1 {
+            let b = core.bounds(g.a.editors[0].doc.marks[0])
+            let (k, _, _) = g.a.editors[0].fit()
+            g.expect(std.f64.abs(b.w * k - 140.0) < 2.0 && std.f64.abs(b.h * k - 80.0) < 2.0, "the rectangle has the size that was dragged (${b.w * k} x ${b.h * k})")
+        }
+        g.key(w, "t", 17, 0)
+        g.expect(g.a.editors[0].tool == .Text, "pressing T picks the text tool")
+        g.click(w, 420.0, 420.0)
+        for c in ["H", "i"] { g.key(w, c, if c == "H" { 4 } else { 34 }, 0) }
+        g.key(w, " ", 49, 0)
+        g.key(w, "t", 17, 0)
+        let said = if g.a.editors[0].doc.marks.len() == 2 { g.a.editors[0].doc.marks[1].text.clone() } else { "" }
+        g.expect(said == "Hi t", "typing goes into the text mark, spaces too (\"$said\")")
+        g.key(w, "\u{7f}", 51, 0)
+        g.expect(g.a.editors[0].doc.marks.len() == 2 && g.a.editors[0].doc.marks[1].text == "Hi ", "backspace removes one letter")
+        g.key(w, "\u{1b}", 53, 0)
+        g.expect(!g.a.editors[0].typing, "escape ends typing")
+        g.key(w, "z", 6, 0x100000)
+        g.expect(g.a.editors[0].doc.marks.len() < 2, "command-Z undoes")
+        // Thickness slider: the panel is the right 268 points.
+        // The arrow tool picks the rectangle up by its edge, and undo puts it back.
+        g.key(w, "a", 0, 0)
+        g.expect(g.a.editors[0].tool == .Arrow, "pressing A picks the arrow")
+        let was = g.a.editors[0].doc.marks[0].a
+        g.drag(w, 200.0, 290.0, 240.0, 290.0)
+        g.expect(g.a.editors[0].doc.marks.len() == 1 && g.a.editors[0].doc.marks[0].a.x > was.x + 20.0, "any tool moves a mark that is already there")
+        g.key(w, "z", 6, 0x100000)
+        g.expect(g.a.editors[0].doc.marks.len() == 1 && g.a.editors[0].doc.marks[0].a == was, "undo moves it back")
+        // Another capture from the library.
+        if mac.read_pic(args[0]) is .Some(q) { let _ = g.a.keep(q, 144.0); q.free() }
+        let add = g.find(w, "Add a picture", 760.0, 1060.0, 26.0)
+        g.click(w, add, 26.0)
+        g.turn(12)
+        g.shot(w, "${args[1]}/library.png")
+        let left = std.f64.clamp(add - 192.0, 8.0, 1080.0 - 392.0)
+        g.click(w, left + 70.0, 26.0 + 15.0 + 7.0 + 8.0 + 24.0 + 40.0)
+        g.turn(3)
+        g.expect(g.a.editors[0].doc.marks.len() == 2 && g.a.editors[0].doc.marks[1].tool == .Picture, "a picture from the library is added")
+        g.key(w, "z", 6, 0x100000)
+        g.key(w, "a", 0, 0)
+        let before = g.a.editors[0].width
+        g.drag(w, 860.0, 359.0, 1000.0, 359.0)
+        g.expect(g.a.editors[0].width > before + 5.0, "the slider changes thickness ($before to ${g.a.editors[0].width})")
+
+        g.a.act(.Settings)
+        g.turn(50)
+        g.click(.Settings, 90.0, 104.0)
+        g.expect(g.a.tab == 1, "clicking a settings tab opens it")
+        // First shortcut row, on the right.
+        g.click(.Settings, 645.0, 80.0)
+        g.expect(g.a.catching == .Some(0), "clicking a shortcut waits for keys")
+        g.key(.Settings, "k", 40, 0x140000)
+        g.expect(g.a.set.keys[0] == core.Keys { code: 40, cmd: true, ctrl: true }, "pressing keys sets the shortcut (${g.a.set.keys[0].show()})")
+        g.click(.Settings, 90.0, 140.0)
+        let freeze = g.a.set.freeze
+        g.click(.Settings, 640.0, 76.0)
+        g.expect(g.a.set.freeze != freeze, "a switch changes its setting")
+
+        // The overlay, with the picture standing in for the screen.
+        let .Some(p) = mac.read_pic(args[0]) else { return 3 }
+        let d = g.d
+        g.a.set.freeze = true
+        g.a.shade = .Some(app.Shade { mode: .Area, shots: [app.Shot { d, pic: .Some(p) }], wins: [] })
+        g.a.upload(.Shade(0), 0, p, false)
+        g.turn(50)
+        let had = g.a.hist.items.len()
+        g.drag(.Shade(0), 100.0, 100.0, 300.0, 220.0)
+        g.turn(50)
+        g.expect(g.a.shade is .None && g.a.hist.items.len() == had + 1, "dragging on the overlay captures the area")
+        if g.a.hist.items.len() > had { let i = g.a.hist.items[0].clone(); g.expect(i.w == 200.0 * d.scale && i.h == 120.0 * d.scale, "the capture is the dragged size at screen scale (${i.w} x ${i.h}, scale ${d.scale})") }
+        g.expect(g.a.cards.len() == 1 && g.r.is_open(.Cards), "a card appears")
+        g.turn(50)
+        g.point(.Cards, 100.0, 60.0)
+        g.expect(g.a.cards.len() == 1 && g.a.cards[0].hover, "pointing at the card shows its buttons")
+        // The corner button at the top left closes it.
+        g.click(.Cards, 16.0 + 6.0 + 15.0, 8.0 + 6.0 + 15.0)
+        g.expect(g.a.cards.len() == 0, "the card closes")
+        // The app released the first one with its overlay.
+        let .Some(p) = mac.read_pic(args[0]) else { return 3 }
+        // Copying in the editor closes it together with the picture's card.
+        if g.a.hist.items.len() > 0 {
+            let it = g.a.hist.items[0].clone()
+            if mac.read_pic(it.path) is .Some(q) { g.a.show_card(it, q); q.free() }
+            g.a.open_editor(it)
+            g.turn(40)
+            let n = g.a.editors.len()
+            let e = g.a.editors[n - 1]
+            let ew: app.Win = .Editor(e.id)
+            let (cx, cy) = (e.w - 40.0, e.h - 28.0)
+            g.expect(g.a.cards.len() == 1, "the card is there while its picture is being edited")
+            g.shot(ew, "${args[1]}/plain.png")
+            g.click(ew, cx, cy)
+            g.turn(5)
+            g.expect(g.a.editors.len() == n - 1 && !g.r.is_open(ew), "Copy closes the editor")
+            g.expect(g.a.cards.len() == 0, "Copy closes the card")
+            g.expect(mac.paste_pic() is .Some(_), "the picture was copied")
+        }
+        // A pin's close button, which only shows while the pointer is on the pin.
+        if g.a.hist.items.len() > 0 {
+            let it = g.a.hist.items[0].clone()
+            g.a.pin_item(it)
+            g.turn(20)
+            g.expect(g.a.pins.len() == 1, "pinning opens a pin")
+            if g.a.pins.len() == 1 {
+                let pw: app.Win = .Pin(g.a.pins[0].id)
+                g.point(pw, 21.0, 21.0)
+                g.turn(3)
+                g.expect(g.a.pins[0].hover, "the pin keeps its buttons while pointing at one")
+                g.click(pw, 21.0, 21.0)
+                g.expect(g.a.pins.len() == 0, "the pin closes")
+            }
+        }
+        // Hints on symbol-only buttons.
+        let undo = g.find(w, "Undo", 700.0, 1060.0, 26.0)
+        g.point(w, undo, 26.0)
+        g.expect(g.a.tip == "Undo (⌘Z)", "pointing at a symbol names it (${g.a.tip})")
+        // A click or a long move of the real pointer hides a hint, so any moment of it counts.
+        for _ in 0..80u64 { g.turn(1); if g.r.is_open(.Tip) { break } }
+        g.turn(2)
+        g.expect(g.r.is_open(.Tip), "the hint shows after a moment")
+        let _ = g.r.with_window(.Tip) { mut v => if !v.screenshot("${args[1]}/tip.png") { std.sys.Stdio.eprintln("no tip picture") } }
+        g.point(w, 300.0, 300.0)
+        g.expect(g.a.tip.len() == 0, "the hint goes when the pointer leaves")
+
+        // Choosing what to record. The toolbar is centred, 200 points above the bottom.
+        let all = d.area
+        let win = mac.WinInfo { id: 1, area: mac.Box4 { x: d.area.x + 200.0, y: d.area.y + 150.0, w: 500.0, h: 300.0 }, owner: "Test", title: "Test", pid: 0 }
+        g.a.set.clicks = false
+        g.a.shade = .Some(app.Shade { mode: .Record, shots: [app.Shot { d, pic: .Some(p) }], wins: [win] })
+        g.turn(30)
+        let _ = g.r.with_window(.Shade(0)) { mut v => if !v.screenshot("${args[1]}/record.png") { std.sys.Stdio.eprintln("no overlay picture") } }
+        g.a.shade_do(0, .Full)
+        g.r.invalidate_all()
+        g.turn(3)
+        let _ = g.r.with_window(.Shade(0)) { mut v => if !v.screenshot("${args[1]}/record1.png") { std.sys.Stdio.eprintln("no overlay picture") } }
+        if g.a.shade is .Some(z) { g.expect(z.set && z.sel.w == all.w && z.sel.h == all.h, "Full Screen selects the display") }
+        g.a.shade_do(0, .Window)
+        g.r.invalidate_all()
+        g.point(.Shade(0), 300.0, 250.0)
+        g.click(.Shade(0), 300.0, 250.0)
+        if g.a.shade is .Some(z) { g.expect(z.set && z.sel == mac.Box4 { x: 200.0, y: 150.0, w: 500.0, h: 300.0 }, "clicking a window selects it (${z.set} ${z.by_window} ${z.pick} ${z.sel.x},${z.sel.y} ${z.sel.w}x${z.sel.h} at ${z.at.x},${z.at.y})") } else { g.expect(false, "the overlay stays up to record a window") }
+        g.turn(5)
+        let _ = g.r.with_window(.Shade(0)) { mut v => if !v.screenshot("${args[1]}/record2.png") { std.sys.Stdio.eprintln("no overlay picture") } }
+        // One toolbar: options open from it, and it switches between pictures and video.
+        let ty = 150.0 + 300.0 + 14.0 + 21.0
+        let opt = g.find(.Shade(0), "Shape, timer", 150.0, 900.0, ty)
+        g.click(.Shade(0), opt, ty)
+        g.turn(3)
+        g.shot(.Shade(0), "${args[1]}/options.png")
+        g.expect(g.a.pop is .Some(_), "Options opens")
+        g.a.shade_do(0, .Key(0))
+        g.expect(g.a.pop is .None && g.a.shade is .Some(_), "Escape closes the menu before the overlay")
+        g.r.invalidate_all()
+        g.turn(3)
+        let photo = g.find(.Shade(0), "Take a picture", 40.0, 500.0, ty)
+        g.click(.Shade(0), photo, ty)
+        if g.a.shade is .Some(z) { g.expect(z.mode == .All && z.set, "the camera button switches to pictures and keeps the selection") }
+        let opt2 = g.find(.Shade(0), "Shape, timer", 150.0, 900.0, ty)
+        g.click(.Shade(0), opt2, ty)
+        g.shot(.Shade(0), "${args[1]}/options2.png")
+        g.a.pop = .None
+        g.a.shade = .None
+        g.turn(3)
+
+        // Stopping, with no report from macOS: the finished file is enough.
+        // (The camera check comes first; it uses an empty frame, never the real camera.)
+        camera_check(mut g, d)
+        let part = "${args[1]}/data/Captures/part-900.mp4"
+        if mac.open_writer(part, 320.0, 200.0, 1.0e6) is .Some(m) {
+            for i in 0..20u64 { let _ = m.frame(i.to_f64() / 20.0) { c => c.fill_rect(0.0, 0.0, 320.0, 200.0, mac.rgb(0x3366FF)) } }
+            let _ = m.finish()
+        }
+        g.a.rec = .Some(app.Rec { d, area: mac.Box4 { x: 200.0, y: 200.0, w: 320.0, h: 200.0 }, parts: [part.clone()] })
+        g.turn(20)
+        let films = g.a.hist.items.len()
+        // The bar is 330 wide with its controls centred; Stop is in the middle.
+        g.point(.Bar, 180.0, 28.0)
+        g.expect(g.a.tip == "Stop and save", "the Stop button is where it looks (${g.a.tip})")
+        g.click(.Bar, 180.0, 28.0)
+        g.turn(10)
+        g.expect(g.a.rec is .None && g.a.hist.items.len() == films + 1, "Stop ends the recording and keeps it")
+        sweep_check(mut g, "${args[1]}/data")
+        // Zooms on the studio's timeline. The film lasts 6 seconds.
+        let film = "${args[1]}/film.mp4"
+        let spots: Vec<core.Spot> = []
+        if mac.open_writer(film, 960.0, 600.0, 4.0e6) is .Some(m) {
+            for i in 0..90u64 {
+                let t = i.to_f64() / 15.0
+                let _ = m.frame(t) { c => { c.image(p, 0.0, 0.0, 960.0, 600.0); c.fill_round((0.1 + t * 0.13) * 960.0, 290.0, 20.0, 20.0, 10.0, mac.rgb(0xFF0000)) } }
+                spots.push(core.Spot { t, x: 0.1 + t * 0.13, y: 0.5, down: i == 20 })
+            }
+            let _ = m.finish()
+        }
+        let track = "${args[1]}/film.json"
+        std.sys.write_text(track, std.json.encode(spots)) catch { _ => () }
+        g.a.open_studio(core.Item { id: 9001, kind: .Video, path: film, name: "Film", track })
+        g.turn(60)
+        let st: app.Win = .Studio
+        if g.a.studio is .Some(z) { g.expect(z.look.zooms.len() == 1, "a click in the recording makes a zoom") }
+        // The zoom track is 32 points tall, 10 above the bottom, and starts 20 points in.
+        let (sw, sh, px): (f64, f64, f64) = match g.a.studio { .Some(z) => (z.w, z.h, z.per_second()), .None => (0.0f64, 0.0f64, 1.0f64) }
+        let lane = sh - 160.0 + 10.0 + 30.0 + 8.0 + 60.0 + 16.0
+        g.drag(st, 20.0 + 4.0 * px, lane, 20.0 + 5.0 * px, lane)
+        let z1 = zooms(g)
+        g.expect(z1.len() == 2 && std.f64.abs(z1[1].from - 4.0) < 0.08 && std.f64.abs(z1[1].to - 5.0) < 0.08, "dragging on empty track draws a zoom (${show(z1)})")
+        g.drag(st, 20.0 + 4.5 * px, lane, 20.0 + 5.1 * px, lane)
+        let z2 = zooms(g)
+        g.expect(z2.len() == 2 && std.f64.abs(z2[1].from - 4.6) < 0.08 && std.f64.abs(z2[1].to - z2[1].from - 1.0) < 0.08, "dragging a zoom moves it (${show(z2)})")
+        g.drag(st, 20.0 + z2[1].from * px + 4.0, lane, 20.0 + 3.6 * px + 4.0, lane)
+        let z3 = zooms(g)
+        g.expect(z3.len() == 2 && std.f64.abs(z3[1].from - 3.6) < 0.08 && z3[1].to == z2[1].to, "dragging its left end stretches it (${show(z3)})")
+        g.shot(st, "${args[1]}/studio.png")
+        // Aim by dragging the small picture: panel is 268 wide, the picture 236 by 148.
+        g.drag(st, sw - 268.0 + 16.0 + 118.0, 264.0, sw - 268.0 + 16.0 + 50.0, 240.0)
+        let z4 = zooms(g)
+        g.expect(z4.len() == 2 && !z4[1].follow && z4[1].x < 0.35, "dragging the small picture aims the zoom (${show(z4)})")
+        g.shot(st, "${args[1]}/studio2.png")
+        g.key(st, "\u{7f}", 51, 0)
+        g.expect(zooms(g).len() == 1, "delete removes the chosen zoom")
+        g.key(st, "z", 6, 0x100000)
+        g.expect(zooms(g).len() == 2, "command-Z brings it back")
+        g.click(st, 20.0 + 3.1 * px, lane)
+        g.expect(zooms(g).len() == 3 || zooms(g).len() == 2, "a click near a gap never overlaps zooms (${show(zooms(g))})")
+        g.a.studio_do(.PickZoom(1000000))
+        g.shot(st, "${args[1]}/studio3.png")
+        g.a.close_studio()
+        g.turn(3)
+        g.r.close()
+        mac.Mac.pool_pop(pool)
+        std.sys.Stdio.eprintln("${g.bad} failed")
+        if g.bad == 0 { 0 } else { 1 }
+    }
+}

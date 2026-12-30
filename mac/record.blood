@@ -1,0 +1,67 @@
+/// Screen recording. ScreenCaptureKit writes the MP4 itself, so no frames pass through Blood.
+namespace mac
+
+@derive(Copy)
+pub struct RecSpec {
+    pub display: Display
+    /// Area to record, in points relative to the display.
+    pub area: Box4
+    pub fps: u64 = 30
+    /// Output pixels per point.
+    pub scale: f64 = 2.0
+    pub cursor: bool = true
+    pub audio: bool = false
+    pub mic: bool = false
+    pub icons: bool = false
+}
+
+/// A running stream. It owns the `SCStream`, which `Stream.free` releases.
+@derive(Copy, Eq) pub struct Stream { pub obj: Obj }
+
+pub fn start_recording(c: Obj, spec: RecSpec, own: [i64], path: str, target: Obj) -> Option<Stream> needs { Mac, objc.BlockRuntime } {
+    let .Some(sd) = find_display(c, spec.display.id) else { return .None }
+    let f = Mac.sc_filter(Mac.alloc(cls("SCContentFilter")), sd, hidden_windows(c, own, spec.icons))
+    // H.264 needs even sizes, and encoders stop at 4096 pixels a side.
+    let k = std.f64.min(spec.scale, 4096.0 / std.f64.max(1.0, std.f64.max(spec.area.w, spec.area.h)))
+    let pw = std.f64.floor(spec.area.w * k / 2.0) * 2.0
+    let ph = std.f64.floor(spec.area.h * k / 2.0) * 2.0
+    let conf = config(pw, ph, spec.cursor)
+    Mac.sc_source(conf, objc.CgRect.new(spec.area.x, spec.area.y, spec.area.w, spec.area.h))
+    Mac.sc_interval(conf, Time { value: 1, scale: spec.fps.to_i32(), flags: 1 })
+    Mac.sc_audio(conf, spec.audio)
+    Mac.sc_own_audio(conf, true)
+    Mac.sc_mic(conf, spec.mic)
+    let oc = make("SCRecordingOutputConfiguration")
+    Mac.sc_out_url(oc, file_url(path))
+    Mac.sc_out_codec(oc, ns("avc1"))
+    Mac.sc_out_type(oc, ns("public.mpeg-4"))
+    let out = Mac.sc_output(Mac.alloc(cls("SCRecordingOutput")), oc, target)
+    let st = Mac.sc_stream(Mac.alloc(cls("SCStream")), f, conf, .None)
+    let added = Mac.sc_add_output(st, out, .None)
+    Mac.release(f)
+    Mac.release(conf)
+    Mac.release(oc)
+    Mac.release(out)
+    if !added { Mac.release(st); return .None }
+    let w = Wait.new()
+    let fd = w.wr
+    // The block answers 1 for success, 2 for an error.
+    let b = Mac.done1() { e => { let _ = Mac.write_note(fd, Note { a: if e is .Some(_) { 2 } else { 1 } }, 32) } }
+    Mac.sc_start(st, b)
+    let got = w.take(8000)
+    objc.block_release(move b)
+    if got == 1 { .Some(Stream { obj: st }) } else { Mac.release(st); .None }
+}
+
+/// Stops the stream. The file is complete a little later. The stream has to outlive that moment,
+/// so it is freed separately.
+pub fn stop_recording(s: Stream) needs { Mac, objc.BlockRuntime } {
+    let w = Wait.new()
+    let fd = w.wr
+    let b = Mac.done1() { e => { let _ = Mac.write_note(fd, Note { a: 1 }, 32) } }
+    Mac.sc_stop(s.obj, b)
+    let _ = w.take(8000)
+    objc.block_release(move b)
+}
+
+pub fn Stream.free(s: Stream) needs { Mac } { Mac.release(s.obj) }

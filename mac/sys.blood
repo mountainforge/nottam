@@ -1,0 +1,400 @@
+/// The macOS frameworks, called directly from Blood. Every line is a typed Objective-C message or C
+/// function. Objects are plain `Obj` handles: `new`/`alloc`/`copy`/`Create` results are owned and
+/// must be released; everything else is autoreleased and lives until the turn's pool is popped.
+namespace mac
+
+/// An Objective-C or CoreFoundation object pointer.
+@repr(transparent) @derive(Copy, Eq) pub struct Obj { priv raw: u64 }
+
+@repr(C) @derive(Copy)
+pub struct Affine { pub a: f64 = 1.0, pub b: f64 = 0.0, pub c: f64 = 0.0, pub d: f64 = 1.0, pub tx: f64 = 0.0, pub ty: f64 = 0.0 }
+
+@repr(C) @derive(Copy)
+pub struct Time { pub value: i64 = 0, pub scale: i32 = 0, pub flags: u32 = 0, pub epoch: i64 = 0 }
+
+@repr(C) @derive(Copy)
+pub struct TimeRange { pub start: Time, pub duration: Time }
+
+@repr(C) @derive(Copy)
+pub struct HotKeyId { pub sig: u32 = 0, pub id: u32 = 0 }
+
+/// One message from a macOS callback to the UI loop, carried through a pipe.
+@repr(C) @derive(Copy)
+pub struct Note { pub kind: i64 = 0, pub a: i64 = 0, pub b: f64 = 0.0, pub c: f64 = 0.0 }
+
+
+pub shareable extern service Mac {
+    // ---- Objective-C runtime
+    fn sel(n: std.ffi.CStr) -> objc.ObjcSel = "sel_registerName"
+    fn get_class(n: std.ffi.CStr) -> Option<objc.ObjcClass> = "objc_getClass"
+    fn alloc_pair(sup: objc.ObjcClass, name: std.ffi.CStr, extra: u64) -> objc.ObjcClass = "objc_allocateClassPair"
+    fn reg_pair(c: objc.ObjcClass) = "objc_registerClassPair"
+    fn add0(c: objc.ObjcClass, s: objc.ObjcSel, f: std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel) -> bool>, t: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add1(c: objc.ObjcClass, s: objc.ObjcSel, f: std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, Option<Obj>) -> ()>, t: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add2(c: objc.ObjcClass, s: objc.ObjcSel, f: std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, Option<Obj>, Option<Obj>) -> ()>, t: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add3(c: objc.ObjcClass, s: objc.ObjcSel, f: std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, Option<Obj>, Option<Obj>, Option<Obj>) -> ()>, t: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add_mask(c: objc.ObjcClass, s: objc.ObjcSel, f: std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, Option<Obj>, i64) -> u64>, t: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add_op(c: objc.ObjcClass, s: objc.ObjcSel, f: std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, Option<Obj>) -> u64>, t: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add_drop(c: objc.ObjcClass, s: objc.ObjcSel, f: std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, Option<Obj>) -> bool>, t: std.ffi.CStr) -> bool = "class_addMethod"
+    fn pool_push() -> u64 = "objc_autoreleasePoolPush"
+    fn pool_pop(p: u64) = "objc_autoreleasePoolPop"
+    fn retain(o: Obj) -> Obj = "objc_retain"
+    fn release(o: Obj) = "objc_release"
+    @objc("alloc") fn alloc(c: objc.ObjcClass) -> Obj
+    @objc("init") fn init(o: Obj) -> Obj
+    @objc("class") fn class_of(o: Obj) -> objc.ObjcClass
+    @objc("isKindOfClass:") fn is_kind(o: Obj, c: objc.ObjcClass) -> bool
+    @objc_block("repeatable") fn done2(f: (Option<Obj>, Option<Obj>) -> ()) -> objc.ObjcBlock<fn(Option<Obj>, Option<Obj>) -> ()>
+    @objc_block("repeatable") fn done1(f: (Option<Obj>) -> ()) -> objc.ObjcBlock<fn(Option<Obj>) -> ()>
+    @objc_block("repeatable") fn done0(f: () -> ()) -> objc.ObjcBlock<fn() -> ()>
+
+    // ---- libc
+    fn pipe(@ptr mut fds: [i32]) -> i32 = "pipe"
+    fn dup2(a: i32, b: i32) -> i32 = "dup2"
+    fn fcntl(fd: i32, cmd: i32, ...v: i32) -> i32 = "fcntl"
+    fn write_note(fd: i32, n: Note, len: u64) -> i64 = "write"
+    fn read_note(fd: i32, mut n: Note, len: u64) -> i64 = "read"
+    fn close_fd(fd: i32) -> i32 = "close"
+    fn poll1(mut p: PollFd, n: u32, ms: i32) -> i32 = "poll"
+    fn getpid() -> i32 = "getpid"
+    fn memcpy_out(@ptr mut dst: [u8], src: Obj, n: u64) -> Obj = "memcpy"
+    fn memcpy_in(dst: Obj, @ptr src: [u8], n: u64) -> Obj = "memcpy"
+    fn usleep(us: u32) -> i32 = "usleep"
+
+    // ---- Foundation
+    @objc("stringWithUTF8String:") fn str8(c: objc.ObjcClass, s: std.ffi.CStr) -> Option<Obj>
+    @objc("UTF8String") fn utf8(o: Obj) -> Option<std.ffi.CStr>
+    @objc("description") fn description(o: Obj) -> Obj
+    @objc("localizedDescription") fn error_text(o: Obj) -> Obj
+    @objc("count") fn count(o: Obj) -> u64
+    @objc("objectAtIndex:") fn at(o: Obj, i: u64) -> Obj
+    @objc("array") fn array(c: objc.ObjcClass) -> Obj
+    @objc("arrayWithObject:") fn array1(c: objc.ObjcClass, o: Obj) -> Obj
+    @objc("addObject:") fn push(a: Obj, o: Obj)
+    @objc("dictionary") fn dict(c: objc.ObjcClass) -> Obj
+    @objc("setObject:forKey:") fn put(d: Obj, v: Obj, k: Obj)
+    @objc("objectForKey:") fn get(d: Obj, k: Obj) -> Option<Obj>
+    @objc("numberWithDouble:") fn num(c: objc.ObjcClass, v: f64) -> Obj
+    @objc("numberWithLongLong:") fn int(c: objc.ObjcClass, v: i64) -> Obj
+    @objc("numberWithBool:") fn boolean(c: objc.ObjcClass, v: bool) -> Obj
+    @objc("doubleValue") fn double_value(o: Obj) -> f64
+    @objc("longLongValue") fn long_value(o: Obj) -> i64
+    @objc("fileURLWithPath:") fn file_url(c: objc.ObjcClass, p: Obj) -> Obj
+    @objc("URLWithString:") fn url(c: objc.ObjcClass, p: Obj) -> Option<Obj>
+    @objc("path") fn url_path(o: Obj) -> Option<Obj>
+    @objc("absoluteString") fn url_string(o: Obj) -> Obj
+    @objc("dataWithBytes:length:") fn data(c: objc.ObjcClass, @ptr b: [u8], n: u64) -> Obj
+    @objc("length") fn length(o: Obj) -> u64
+    @objc("bytes") fn bytes(o: Obj) -> Option<Obj>
+    @objc("mainBundle") fn main_bundle(c: objc.ObjcClass) -> Obj
+    @objc("bundleIdentifier") fn bundle_id(o: Obj) -> Option<Obj>
+    @objc("sharedAppleEventManager") fn ae_manager(c: objc.ObjcClass) -> Obj
+    @objc("setEventHandler:andSelector:forEventClass:andEventID:") fn ae_handle(m: Obj, t: Obj, s: objc.ObjcSel, cls: u32, id: u32)
+    @objc("paramDescriptorForKeyword:") fn ae_param(e: Obj, k: u32) -> Option<Obj>
+    @objc("stringValue") fn string_value(o: Obj) -> Option<Obj>
+    @objc("date") fn date(c: objc.ObjcClass) -> Obj
+    @objc("setDateFormat:") fn date_format(o: Obj, f: Obj)
+    @objc("stringFromDate:") fn date_string(o: Obj, d: Obj) -> Obj
+
+    // ---- Application, screens and windows
+    @objc("sharedApplication") fn app(c: objc.ObjcClass) -> Obj
+    @objc("activateIgnoringOtherApps:") fn activate(a: Obj, v: bool)
+    @objc("windows") fn app_windows(a: Obj) -> Obj
+    @objc("currentEvent") fn current_event(a: Obj) -> Option<Obj>
+    @objc("windowWithWindowNumber:") fn window_numbered(a: Obj, n: i64) -> Option<Obj>
+    @objc("title") fn title(o: Obj) -> Option<Obj>
+    @objc("windowNumber") fn window_number(o: Obj) -> i64
+    @objc("setLevel:") fn set_level(o: Obj, l: i64)
+    @objc("setAlphaValue:") fn set_alpha(o: Obj, a: f64)
+    @objc("setIgnoresMouseEvents:") fn set_click_through(o: Obj, v: bool)
+    @objc("setHasShadow:") fn set_shadow(o: Obj, v: bool)
+    @objc("setMovableByWindowBackground:") fn set_movable(o: Obj, v: bool)
+    @objc("contentView") fn content_view(o: Obj) -> Option<Obj>
+    @objc("subviews") fn subviews(o: Obj) -> Obj
+    @objc("frame") fn frame(o: Obj) -> objc.CgRect
+    @objc("visibleFrame") fn visible_frame(o: Obj) -> objc.CgRect
+    @objc("backingScaleFactor") fn backing_scale(o: Obj) -> f64
+    @objc("setFrame:display:") fn set_frame(o: Obj, move r: objc.CgRect, d: bool)
+    @objc("orderFrontRegardless") fn order_front(o: Obj)
+    @objc("makeKeyAndOrderFront:") fn make_key(o: Obj, s: Option<Obj>)
+    @objc("isVisible") fn is_visible(o: Obj) -> bool
+    @objc("screens") fn screens(c: objc.ObjcClass) -> Obj
+    @objc("deviceDescription") fn device_description(o: Obj) -> Obj
+    @objc("pressedMouseButtons") fn pressed_buttons(c: objc.ObjcClass) -> u64
+    @objc("runningApplicationWithProcessIdentifier:") fn app_of(c: objc.ObjcClass, pid: i32) -> Option<Obj>
+    @objc("activateWithOptions:") fn bring_forward(a: Obj, how: u64) -> bool
+    @objc("windowNumberAtPoint:belowWindowWithWindowNumber:") fn window_under(c: objc.ObjcClass, move p: objc.CgPoint, below: i64) -> i64
+    @objc("mouseLocation") fn mouse_location(c: objc.ObjcClass) -> objc.CgPoint
+    @objc("crosshairCursor") fn crosshair(c: objc.ObjcClass) -> Obj
+    @objc("resizeLeftRightCursor") fn stretch_cursor(c: objc.ObjcClass) -> Obj
+    @objc("arrowCursor") fn arrow_cursor(c: objc.ObjcClass) -> Obj
+    @objc("set") fn cursor_set(o: Obj)
+    @objc("sharedWorkspace") fn workspace(c: objc.ObjcClass) -> Obj
+    @objc("openURL:") fn open_url(w: Obj, u: Obj) -> bool
+    @objc("soundNamed:") fn sound(c: objc.ObjcClass, n: Obj) -> Option<Obj>
+    @objc("initWithContentsOfFile:byReference:") fn sound_file(o: Obj, p: Obj, r: bool) -> Option<Obj>
+    @objc("play") fn play(o: Obj) -> bool
+    @objc("addGlobalMonitorForEventsMatchingMask:handler:") fn global_monitor(c: objc.ObjcClass, m: u64, b: objc.ObjcBlock<fn(Option<Obj>) -> ()>) -> Option<Obj>
+    @objc("removeMonitor:") fn remove_monitor(c: objc.ObjcClass, m: Obj)
+    @objc("type") fn event_type(e: Obj) -> u64
+    @objc("keyCode") fn key_code(e: Obj) -> u16
+    @objc("modifierFlags") fn modifiers(e: Obj) -> u64
+
+    // ---- Status item and menus
+    @objc("systemStatusBar") fn status_bar(c: objc.ObjcClass) -> Obj
+    @objc("statusItemWithLength:") fn status_item(b: Obj, l: f64) -> Obj
+    @objc("button") fn status_button(i: Obj) -> Option<Obj>
+    @objc("setMenu:") fn set_menu(i: Obj, m: Obj)
+    @objc("setTitle:") fn set_title(o: Obj, t: Obj)
+    @objc("setImage:") fn set_image(o: Obj, i: Option<Obj>)
+    @objc("setImagePosition:") fn set_image_position(o: Obj, p: u64)
+    @objc("imageWithSystemSymbolName:accessibilityDescription:") fn symbol(c: objc.ObjcClass, n: Obj, d: Option<Obj>) -> Option<Obj>
+    @objc("setTemplate:") fn set_template(o: Obj, v: bool)
+    @objc("initWithTitle:") fn init_title(o: Obj, t: Obj) -> Obj
+    @objc("setAutoenablesItems:") fn set_autoenable(o: Obj, v: bool)
+    @objc("addItemWithTitle:action:keyEquivalent:") fn add_item(m: Obj, t: Obj, a: Option<objc.ObjcSel>, k: Obj) -> Obj
+    @objc("addItem:") fn add_raw_item(m: Obj, i: Obj)
+    @objc("separatorItem") fn separator(c: objc.ObjcClass) -> Obj
+    @objc("removeAllItems") fn clear_menu(m: Obj)
+    @objc("setTarget:") fn set_target(o: Obj, t: Obj)
+    @objc("setTag:") fn set_tag(o: Obj, t: i64)
+    @objc("tag") fn tag(o: Obj) -> i64
+    @objc("setState:") fn set_state(o: Obj, s: i64)
+    @objc("setSubmenu:") fn set_submenu(o: Obj, m: Obj)
+    @objc("setKeyEquivalentModifierMask:") fn set_key_mask(o: Obj, m: u64)
+
+    // ---- Pasteboard, drag and drop, sharing
+    @objc("generalPasteboard") fn pasteboard(c: objc.ObjcClass) -> Obj
+    @objc("pasteboardWithName:") fn pasteboard_named(c: objc.ObjcClass, n: Obj) -> Obj
+    @objc("clearContents") fn pb_clear(o: Obj) -> i64
+    @objc("writeObjects:") fn pb_write(o: Obj, a: Obj) -> bool
+    @objc("setString:forType:") fn pb_text(o: Obj, s: Obj, t: Obj) -> bool
+    @objc("setData:forType:") fn pb_data(o: Obj, s: Obj, t: Obj) -> bool
+    @objc("dataForType:") fn pb_get(o: Obj, t: Obj) -> Option<Obj>
+    @objc("stringForType:") fn pb_string(o: Obj, t: Obj) -> Option<Obj>
+    @objc("initWithPasteboardWriter:") fn drag_item(o: Obj, w: Obj) -> Obj
+    @objc("setDraggingFrame:contents:") fn drag_frame(o: Obj, move r: objc.CgRect, c: Option<Obj>)
+    @objc("beginDraggingSessionWithItems:event:source:") fn drag_begin(v: Obj, items: Obj, e: Obj, s: Obj) -> Option<Obj>
+    @objc("locationInWindow") fn event_location(e: Obj) -> objc.CgPoint
+    @objc("registerForDraggedTypes:") fn accept_drops(v: Obj, t: Obj)
+    @objc("draggingPasteboard") fn drag_pasteboard(i: Obj) -> Obj
+    @objc("initWithItems:") fn share_picker(o: Obj, i: Obj) -> Obj
+    @objc("showRelativeToRect:ofView:preferredEdge:") fn share_show(o: Obj, move r: objc.CgRect, v: Obj, e: u64)
+    @objc("initWithCGImage:size:") fn ns_image(o: Obj, i: Obj, move s: objc.CgSize) -> Obj
+    @objc("showSamplerWithSelectionHandler:") fn sample_color(o: Obj, b: objc.ObjcBlock<fn(Option<Obj>) -> ()>)
+    @objc("colorUsingColorSpace:") fn color_in(o: Obj, s: Obj) -> Option<Obj>
+    @objc("sRGBColorSpace") fn srgb_space(c: objc.ObjcClass) -> Obj
+    @objc("redComponent") fn red(o: Obj) -> f64
+    @objc("greenComponent") fn green(o: Obj) -> f64
+    @objc("blueComponent") fn blue(o: Obj) -> f64
+
+    // ---- Login item
+    @objc("mainAppService") fn login_service(c: objc.ObjcClass) -> Obj
+    @objc("registerAndReturnError:") fn login_on(o: Obj, e: Option<Obj>) -> bool
+    @objc("unregisterAndReturnError:") fn login_off(o: Obj, e: Option<Obj>) -> bool
+
+    // ---- CoreGraphics
+    fn screen_access() -> bool = "CGPreflightScreenCaptureAccess"
+    fn ask_screen_access() -> bool = "CGRequestScreenCaptureAccess"
+    fn ax_trusted() -> bool = "AXIsProcessTrusted"
+    fn ax_trusted_ask(o: Obj) -> bool = "AXIsProcessTrustedWithOptions"
+    fn cs_named(n: Obj) -> Obj = "CGColorSpaceCreateWithName"
+    fn bitmap(d: Option<Obj>, w: u64, h: u64, bits: u64, row: u64, cs: Obj, info: u32) -> Option<Obj> = "CGBitmapContextCreate"
+    fn bitmap_data(c: Obj) -> Option<Obj> = "CGBitmapContextGetData"
+    fn bitmap_image(c: Obj) -> Option<Obj> = "CGBitmapContextCreateImage"
+    fn ctx_release(c: Obj) = "CGContextRelease"
+    fn img_release(c: Obj) = "CGImageRelease"
+    fn img_retain(c: Obj) -> Obj = "CGImageRetain"
+    fn img_w(i: Obj) -> u64 = "CGImageGetWidth"
+    fn img_h(i: Obj) -> u64 = "CGImageGetHeight"
+    fn img_crop(i: Obj, move r: objc.CgRect) -> Option<Obj> = "CGImageCreateWithImageInRect"
+    fn save(c: Obj) = "CGContextSaveGState"
+    fn restore(c: Obj) = "CGContextRestoreGState"
+    fn translate(c: Obj, x: f64, y: f64) = "CGContextTranslateCTM"
+    fn scale(c: Obj, x: f64, y: f64) = "CGContextScaleCTM"
+    fn rotate(c: Obj, a: f64) = "CGContextRotateCTM"
+    fn fill_color(c: Obj, r: f64, g: f64, b: f64, a: f64) = "CGContextSetRGBFillColor"
+    fn stroke_color(c: Obj, r: f64, g: f64, b: f64, a: f64) = "CGContextSetRGBStrokeColor"
+    fn line_width(c: Obj, w: f64) = "CGContextSetLineWidth"
+    fn line_cap(c: Obj, k: i32) = "CGContextSetLineCap"
+    fn line_join(c: Obj, k: i32) = "CGContextSetLineJoin"
+    fn line_dash(c: Obj, p: f64, @ptr l: [f64], n: u64) = "CGContextSetLineDash"
+    fn alpha(c: Obj, a: f64) = "CGContextSetAlpha"
+    fn blend(c: Obj, m: i32) = "CGContextSetBlendMode"
+    fn quality(c: Obj, q: i32) = "CGContextSetInterpolationQuality"
+    fn begin(c: Obj) = "CGContextBeginPath"
+    fn close(c: Obj) = "CGContextClosePath"
+    fn move_to(c: Obj, x: f64, y: f64) = "CGContextMoveToPoint"
+    fn line_to(c: Obj, x: f64, y: f64) = "CGContextAddLineToPoint"
+    fn quad_to(c: Obj, cx: f64, cy: f64, x: f64, y: f64) = "CGContextAddQuadCurveToPoint"
+    fn curve_to(c: Obj, ax: f64, ay: f64, bx: f64, by: f64, x: f64, y: f64) = "CGContextAddCurveToPoint"
+    fn add_rect(c: Obj, move r: objc.CgRect) = "CGContextAddRect"
+    fn add_ellipse(c: Obj, move r: objc.CgRect) = "CGContextAddEllipseInRect"
+    fn add_arc(c: Obj, x: f64, y: f64, r: f64, a0: f64, a1: f64, cw: i32) = "CGContextAddArc"
+    fn fill(c: Obj) = "CGContextFillPath"
+    fn fill_eo(c: Obj) = "CGContextEOFillPath"
+    fn stroke(c: Obj) = "CGContextStrokePath"
+    fn clip(c: Obj) = "CGContextClip"
+    fn clear_rect(c: Obj, move r: objc.CgRect) = "CGContextClearRect"
+    fn draw_image(c: Obj, move r: objc.CgRect, i: Obj) = "CGContextDrawImage"
+    fn shadow(c: Obj, move o: objc.CgSize, blur: f64, col: Option<Obj>) = "CGContextSetShadowWithColor"
+    fn begin_layer(c: Obj, aux: Option<Obj>) = "CGContextBeginTransparencyLayer"
+    fn end_layer(c: Obj) = "CGContextEndTransparencyLayer"
+    fn color_srgb(r: f64, g: f64, b: f64, a: f64) -> Obj = "CGColorCreateSRGB"
+    fn color_release(c: Obj) = "CGColorRelease"
+    fn gradient(cs: Obj, @ptr comps: [f64], @ptr locs: [f64], n: u64) -> Obj = "CGGradientCreateWithColorComponents"
+    fn gradient_release(g: Obj) = "CGGradientRelease"
+    fn draw_linear(c: Obj, g: Obj, move a: objc.CgPoint, move b: objc.CgPoint, o: u32) = "CGContextDrawLinearGradient"
+    fn text_matrix(c: Obj, move m: Affine) = "CGContextSetTextMatrix"
+    fn text_pos(c: Obj, x: f64, y: f64) = "CGContextSetTextPosition"
+    fn text_mode(c: Obj, m: i32) = "CGContextSetTextDrawingMode"
+    fn window_list(o: u32, w: u32) -> Option<Obj> = "CGWindowListCopyWindowInfo"
+    fn rect_from(d: Obj, mut r: objc.CgRect) -> bool = "CGRectMakeWithDictionaryRepresentation"
+    fn scroll_event(src: Option<Obj>, units: u32, n: u32, ...a: i32) -> Option<Obj> = "CGEventCreateScrollWheelEvent"
+    fn scroll_event2(src: Option<Obj>, units: u32, n: u32, a: i32, b: i32, c: i32) -> Option<Obj> = "CGEventCreateScrollWheelEvent2"
+    fn event_at(e: Obj, move p: objc.CgPoint) = "CGEventSetLocation"
+    fn event_post(tap: u32, e: Obj) = "CGEventPost"
+    fn cf_release(o: Obj) = "CFRelease"
+
+    // ---- CoreText
+    fn ct_line(a: Obj) -> Obj = "CTLineCreateWithAttributedString"
+    fn ct_draw(l: Obj, c: Obj) = "CTLineDraw"
+    fn ct_width(l: Obj, mut asc: f64, mut desc: f64, mut lead: f64) -> f64 = "CTLineGetTypographicBounds"
+    @objc("initWithString:attributes:") fn attr_string(o: Obj, s: Obj, d: Obj) -> Obj
+    @objc("systemFontOfSize:weight:") fn font_system(c: objc.ObjcClass, s: f64, w: f64) -> Obj
+    @objc("monospacedSystemFontOfSize:weight:") fn font_mono(c: objc.ObjcClass, s: f64, w: f64) -> Obj
+    @objc("fontWithName:size:") fn font_named(c: objc.ObjcClass, n: Obj, s: f64) -> Option<Obj>
+
+    // ---- ImageIO
+    fn src_url(u: Obj, o: Option<Obj>) -> Option<Obj> = "CGImageSourceCreateWithURL"
+    fn src_data(u: Obj, o: Option<Obj>) -> Option<Obj> = "CGImageSourceCreateWithData"
+    fn src_image(s: Obj, i: u64, o: Option<Obj>) -> Option<Obj> = "CGImageSourceCreateImageAtIndex"
+    fn dst_url(u: Obj, t: Obj, n: u64, o: Option<Obj>) -> Option<Obj> = "CGImageDestinationCreateWithURL"
+    fn dst_add(d: Obj, i: Obj, o: Option<Obj>) = "CGImageDestinationAddImage"
+    fn dst_props(d: Obj, o: Option<Obj>) = "CGImageDestinationSetProperties"
+    fn dst_done(d: Obj) -> bool = "CGImageDestinationFinalize"
+
+    // ---- ScreenCaptureKit
+    @objc("getShareableContentExcludingDesktopWindows:onScreenWindowsOnly:completionHandler:") fn sc_content(c: objc.ObjcClass, d: bool, o: bool, b: objc.ObjcBlock<fn(Option<Obj>, Option<Obj>) -> ()>)
+    @objc("displays") fn sc_displays(o: Obj) -> Obj
+    @objc("displayID") fn sc_display_id(o: Obj) -> u32
+    @objc("windowID") fn sc_window_id(o: Obj) -> u32
+    @objc("windowLayer") fn sc_window_layer(o: Obj) -> i64
+    @objc("owningApplication") fn sc_window_app(o: Obj) -> Option<Obj>
+    @objc("processID") fn sc_app_pid(o: Obj) -> i32
+    @objc("initWithDisplay:excludingWindows:") fn sc_filter(o: Obj, d: Obj, w: Obj) -> Obj
+    @objc("initWithDisplay:includingWindows:") fn sc_filter_only(o: Obj, d: Obj, w: Obj) -> Obj
+    @objc("initWithDesktopIndependentWindow:") fn sc_filter_window(o: Obj, w: Obj) -> Obj
+    @objc("contentRect") fn sc_rect(o: Obj) -> objc.CgRect
+    @objc("pointPixelScale") fn sc_scale(o: Obj) -> f32
+    @objc("setWidth:") fn sc_width(o: Obj, v: u64)
+    @objc("setHeight:") fn sc_height(o: Obj, v: u64)
+    @objc("setSourceRect:") fn sc_source(o: Obj, move r: objc.CgRect)
+    @objc("setShowsCursor:") fn sc_cursor(o: Obj, v: bool)
+    @objc("setIgnoreShadowsSingleWindow:") fn sc_no_shadow(o: Obj, v: bool)
+    @objc("setCaptureResolution:") fn sc_resolution(o: Obj, v: i64)
+    @objc("setCapturesAudio:") fn sc_audio(o: Obj, v: bool)
+    @objc("setCaptureMicrophone:") fn sc_mic(o: Obj, v: bool)
+    @objc("setExcludesCurrentProcessAudio:") fn sc_own_audio(o: Obj, v: bool)
+    @objc("setMinimumFrameInterval:") fn sc_interval(o: Obj, move t: Time)
+    @objc("setColorSpaceName:") fn sc_space(o: Obj, n: Obj)
+    @objc("captureImageWithFilter:configuration:completionHandler:") fn sc_shot(c: objc.ObjcClass, f: Obj, conf: Obj, b: objc.ObjcBlock<fn(Option<Obj>, Option<Obj>) -> ()>)
+    @objc("initWithFilter:configuration:delegate:") fn sc_stream(o: Obj, f: Obj, c: Obj, d: Option<Obj>) -> Obj
+    @objc("setOutputURL:") fn sc_out_url(o: Obj, u: Obj)
+    @objc("setVideoCodecType:") fn sc_out_codec(o: Obj, t: Obj)
+    @objc("setOutputFileType:") fn sc_out_type(o: Obj, t: Obj)
+    @objc("initWithConfiguration:delegate:") fn sc_output(o: Obj, c: Obj, d: Obj) -> Obj
+    @objc("addRecordingOutput:error:") fn sc_add_output(o: Obj, r: Obj, e: Option<Obj>) -> bool
+    @objc("startCaptureWithCompletionHandler:") fn sc_start(o: Obj, b: objc.ObjcBlock<fn(Option<Obj>) -> ()>)
+    @objc("stopCaptureWithCompletionHandler:") fn sc_stop(o: Obj, b: objc.ObjcBlock<fn(Option<Obj>) -> ()>)
+
+    // ---- Vision
+    @objc("initWithCGImage:options:") fn vn_handler(o: Obj, i: Obj, d: Obj) -> Obj
+    @objc("performRequests:error:") fn vn_perform(o: Obj, r: Obj, e: Option<Obj>) -> bool
+    @objc("setRecognitionLevel:") fn vn_level(o: Obj, l: i64)
+    @objc("setUsesLanguageCorrection:") fn vn_correct(o: Obj, v: bool)
+    @objc("setAutomaticallyDetectsLanguage:") fn vn_auto(o: Obj, v: bool)
+    @objc("results") fn vn_results(o: Obj) -> Option<Obj>
+    @objc("topCandidates:") fn vn_top(o: Obj, n: u64) -> Obj
+    @objc("string") fn vn_string(o: Obj) -> Obj
+    @objc("payloadStringValue") fn vn_payload(o: Obj) -> Option<Obj>
+    @objc("boundingBox") fn vn_box(o: Obj) -> objc.CgRect
+
+    // ---- AVFoundation and CoreMedia
+    @objc("URLAssetWithURL:options:") fn av_asset(c: objc.ObjcClass, u: Obj, o: Option<Obj>) -> Obj
+    @objc("duration") fn av_duration(o: Obj) -> Time
+    @objc("tracksWithMediaType:") fn av_tracks(o: Obj, t: Obj) -> Obj
+    @objc("naturalSize") fn av_size(o: Obj) -> objc.CgSize
+    @objc("nominalFrameRate") fn av_rate(o: Obj) -> f32
+    @objc("initWithAsset:") fn av_generator(o: Obj, a: Obj) -> Obj
+    @objc("setRequestedTimeToleranceBefore:") fn av_tol_before(o: Obj, move t: Time)
+    @objc("setRequestedTimeToleranceAfter:") fn av_tol_after(o: Obj, move t: Time)
+    @objc("setMaximumSize:") fn av_max_size(o: Obj, move s: objc.CgSize)
+    @objc("copyCGImageAtTime:actualTime:error:") fn av_frame(o: Obj, move t: Time, a: Option<Obj>, e: Option<Obj>) -> Option<Obj>
+    @objc("playerWithURL:") fn av_player(c: objc.ObjcClass, u: Obj) -> Obj
+    @objc("play") fn av_play(o: Obj)
+    @objc("pause") fn av_pause(o: Obj)
+    @objc("setMuted:") fn av_mute(o: Obj, v: bool)
+    @objc("currentTime") fn av_now(o: Obj) -> Time
+    @objc("seekToTime:toleranceBefore:toleranceAfter:") fn av_seek(o: Obj, move t: Time, move a: Time, move b: Time)
+    @objc("initWithURL:fileType:error:") fn aw_new(o: Obj, u: Obj, t: Obj, e: Option<Obj>) -> Option<Obj>
+    @objc("initWithMediaType:outputSettings:") fn aw_input(o: Obj, t: Obj, s: Obj) -> Obj
+    @objc("initWithAssetWriterInput:sourcePixelBufferAttributes:") fn aw_adaptor(o: Obj, i: Obj, d: Obj) -> Obj
+    @objc("addInput:") fn aw_add(o: Obj, i: Obj)
+    @objc("startWriting") fn aw_start(o: Obj) -> bool
+    @objc("startSessionAtSourceTime:") fn aw_session(o: Obj, move t: Time)
+    @objc("isReadyForMoreMediaData") fn aw_ready(o: Obj) -> bool
+    @objc("pixelBufferPool") fn aw_pool(o: Obj) -> Option<Obj>
+    @objc("appendPixelBuffer:withPresentationTime:") fn aw_append(o: Obj, b: Obj, move t: Time) -> bool
+    @objc("markAsFinished") fn aw_mark(o: Obj)
+    @objc("finishWritingWithCompletionHandler:") fn aw_finish(o: Obj, b: objc.ObjcBlock<fn() -> ()>)
+    @objc("status") fn status(o: Obj) -> i64
+    @objc("composition") fn composition(c: objc.ObjcClass) -> Obj
+    @objc("addMutableTrackWithMediaType:preferredTrackID:") fn comp_track(o: Obj, t: Obj, id: i32) -> Option<Obj>
+    @objc("insertTimeRange:ofTrack:atTime:error:") fn comp_insert(o: Obj, move r: TimeRange, t: Obj, move at: Time, e: Option<Obj>) -> bool
+    @objc("exportSessionWithAsset:presetName:") fn export_session(c: objc.ObjcClass, a: Obj, p: Obj) -> Option<Obj>
+    @objc("setOutputFileType:") fn export_type(o: Obj, t: Obj)
+    @objc("exportAsynchronouslyWithCompletionHandler:") fn export_run(o: Obj, b: objc.ObjcBlock<fn() -> ()>)
+    fn pool_buffer(a: Option<Obj>, p: Obj, mut out: u64) -> i32 = "CVPixelBufferPoolCreatePixelBuffer"
+    fn pb_lock(b: Obj, f: u64) -> i32 = "CVPixelBufferLockBaseAddress"
+    fn pb_unlock(b: Obj, f: u64) -> i32 = "CVPixelBufferUnlockBaseAddress"
+    fn pb_base(b: Obj) -> Option<Obj> = "CVPixelBufferGetBaseAddress"
+    fn pb_row(b: Obj) -> u64 = "CVPixelBufferGetBytesPerRow"
+
+    // ---- Camera
+    @objc("defaultDeviceWithMediaType:") fn cam_device(c: objc.ObjcClass, t: Obj) -> Option<Obj>
+    @objc("authorizationStatusForMediaType:") fn cam_status(c: objc.ObjcClass, t: Obj) -> i64
+    @objc("requestAccessForMediaType:completionHandler:") fn cam_ask(c: objc.ObjcClass, t: Obj, b: objc.ObjcBlock<fn(bool) -> ()>)
+    @objc_block("repeatable") fn done_bool(f: (bool) -> ()) -> objc.ObjcBlock<fn(bool) -> ()>
+    @objc("deviceInputWithDevice:error:") fn cam_input(c: objc.ObjcClass, d: Obj, e: Option<Obj>) -> Option<Obj>
+    @objc("canAddInput:") fn cam_can(s: Obj, i: Obj) -> bool
+    @objc("performSelectorInBackground:withObject:") fn in_background(o: Obj, s: objc.ObjcSel, a: Option<Obj>)
+    @objc("isRunning") fn cam_running(s: Obj) -> bool
+    @objc("isPreviewing") fn cam_previewing(l: Obj) -> bool
+    @objc("layerWithSession:") fn cam_layer(c: objc.ObjcClass, s: Obj) -> Obj
+    @objc("setVideoGravity:") fn cam_gravity(l: Obj, g: Obj)
+    @objc("setFrame:") fn layer_frame(l: Obj, move r: objc.CgRect)
+    @objc("setCornerRadius:") fn layer_radius(l: Obj, r: f64)
+    @objc("setMasksToBounds:") fn layer_mask(l: Obj, v: bool)
+    @objc("setBorderWidth:") fn layer_border(l: Obj, r: f64)
+    @objc("setBorderColor:") fn layer_border_color(l: Obj, c: Obj)
+    @objc("layer") fn view_layer(v: Obj) -> Option<Obj>
+    @objc("addSublayer:") fn add_sublayer(l: Obj, s: Obj)
+    @objc("removeFromSuperlayer") fn remove_layer(l: Obj)
+
+    // ---- Callbacks written in Blood (`mac/events.blood`)
+    @c_symbol("nottam_menu") fn cb_menu() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, Option<Obj>) -> ()>
+    @c_symbol("nottam_url") fn cb_url() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, Option<Obj>, Option<Obj>) -> ()>
+    @c_symbol("nottam_reopen") fn cb_reopen() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, Option<Obj>, Option<Obj>) -> ()>
+    @c_symbol("nottam_drag_mask") fn cb_drag_mask() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, Option<Obj>, i64) -> u64>
+    @c_symbol("nottam_drop_op") fn cb_drop_op() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, Option<Obj>) -> u64>
+    @c_symbol("nottam_drop") fn cb_drop() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, Option<Obj>) -> bool>
+    @c_symbol("nottam_rec_done") fn cb_rec_done() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, Option<Obj>) -> ()>
+    @c_symbol("nottam_rec_fail") fn cb_rec_fail() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, Option<Obj>, Option<Obj>) -> ()>
+}
+
+@repr(C) @derive(Copy) pub struct PollFd { pub fd: i32 = 0, pub events: i16 = 1, pub revents: i16 = 0 }
+
+pub fn Obj.bits(o: Obj) -> i64 { o.raw.to_i64() }
+pub fn Obj.from_bits(b: i64) -> Option<Obj> { if b == 0 { .None } else { .Some(Obj { raw: b.to_u64() }) } }
+pub fn bits_of(o: Option<Obj>) -> i64 { match o { .Some(x) => x.raw.to_i64(), .None => 0 } }

@@ -1,0 +1,36 @@
+/// Reading and writing pictures with ImageIO.
+namespace mac
+
+@derive(Copy, Eq, std.Json) pub enum Format { Png, Jpeg, Heic, Tiff }
+
+pub fn Format.uti(f: Format) -> str { match f { .Png => "public.png", .Jpeg => "public.jpeg", .Heic => "public.heic", .Tiff => "public.tiff" } }
+pub fn Format.ext(f: Format) -> str { match f { .Png => "png", .Jpeg => "jpg", .Heic => "heic", .Tiff => "tiff" } }
+
+pub fn read_pic(path: str) -> Option<Pic> needs { Mac } {
+    let .Some(s) = Mac.src_url(file_url(path), .None) else { return .None }
+    let i = Mac.src_image(s, 0, .None)
+    Mac.cf_release(s)
+    match i { .Some(x) => .Some(Pic.of(x)), .None => .None }
+}
+
+/// Writes `p` at `dpi` (144 for Retina captures, so other apps show them at their real size).
+pub fn write_pic(p: Pic, path: str, f: Format, quality: f64, dpi: f64) -> bool needs { Mac } {
+    let .Some(d) = Mac.dst_url(file_url(path), ns(f.uti()), 1, .None) else { return false }
+    let o = dict()
+    Mac.put(o, num(quality), ns("kCGImageDestinationLossyCompressionQuality"))
+    Mac.put(o, num(dpi), ns("DPIWidth"))
+    Mac.put(o, num(dpi), ns("DPIHeight"))
+    Mac.dst_add(d, p.img, .Some(o))
+    let ok = Mac.dst_done(d)
+    Mac.cf_release(d)
+    ok
+}
+
+/// Decodes an image file held in memory.
+pub fn pic_from_bytes(b: Vec<u8>) -> Option<Pic> needs { Mac } {
+    if b.len() == 0 { return .None }
+    let .Some(s) = Mac.src_data(Mac.data(cls("NSData"), b, b.len()), .None) else { return .None }
+    let i = Mac.src_image(s, 0, .None)
+    Mac.cf_release(s)
+    match i { .Some(x) => .Some(Pic.of(x)), .None => .None }
+}

@@ -1,0 +1,21 @@
+/// Nottam: a screenshot, annotation and screen recording app for macOS, written in Blood.
+/// There is no C or Objective-C in this package: `mac/` binds the system frameworks directly.
+Package {
+    name: "nottam"
+    version: "0.1.0"
+    entry: "nottam.main"
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true },
+        Dep { name: "ui.tokens", source: .Blood },
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true },
+        Dep { name: "image", source: .Blood },
+        Dep { name: "objc", source: .Blood, allow_ffi: true },
+    ]
+    ffi: Ffi {
+        symbols: ["*"]
+        macos: Link {
+            frameworks: ["AppKit", "CoreGraphics", "CoreText", "ImageIO", "ScreenCaptureKit", "AVFoundation", "CoreMedia", "CoreVideo", "VideoToolbox", "Vision", "ServiceManagement", "UniformTypeIdentifiers"]
+        }
+    }
+}

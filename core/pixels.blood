@@ -1,0 +1,123 @@
+/// Work on raw RGBA pixels: redaction, blur and finding the empty margins around content.
+namespace core
+
+/// Hides `w` by `h` RGBA pixels behind `cell`-sized blocks. Each block takes one randomly chosen
+/// pixel plus noise instead of the average, so the original cannot be worked back from the result.
+pub fn pixelate(px: Vec<u8>, w: u64, h: u64, cell: u64, seed: u64) -> Vec<u8> {
+    let out = px.clone()
+    let c = std.num.max(cell, 2u64)
+    let s = seed | 1
+    let y: u64 = 0
+    while y < h {
+        let ch = std.num.min(c, h - y)
+        let x: u64 = 0
+        while x < w {
+            let cw = std.num.min(c, w - x)
+            s = mix(s)
+            let from = ((y + (s >> 8) % ch) * w + x + (s >> 40) % cw) * 4
+            let tone = (s % 17).to_i64() - 8
+            let r = shade(px[from], tone)
+            let g = shade(px[from + 1], tone)
+            let b = shade(px[from + 2], tone)
+            for yy in y..y + ch {
+                let i = (yy * w + x) * 4
+                for k in 0..cw {
+                    out[i + k * 4] = r
+                    out[i + k * 4 + 1] = g
+                    out[i + k * 4 + 2] = b
+                }
+            }
+            x += c
+        }
+        y += c
+    }
+    out
+}
+
+@overflow(wrap) priv fn mix(s: u64) -> u64 {
+    let x = s ^ (s << 13)
+    let y = x ^ (x >> 7)
+    y ^ (y << 17)
+}
+
+priv fn shade(v: u8, t: i64) -> u8 { std.num.clamp(v.to_i64() + t, 0i64, 255i64).to_u8() }
+
+/// Three box blurs, which together are close to a Gaussian. The cost does not depend on `radius`.
+pub fn blur(px: Vec<u8>, w: u64, h: u64, radius: u64) -> Vec<u8> {
+    let a = px.clone()
+    if w == 0 || h == 0 || radius == 0 { return a }
+    let b = px.clone()
+    for pass in 0..3u64 {
+        blur_lines(a, mut b, w, h, radius, 4, w * 4)
+        blur_lines(b, mut a, h, w, radius, w * 4, 4)
+    }
+    a
+}
+
+/// Blurs `lines` runs of `n` pixels; `step` is the byte distance along a run, `pitch` between runs.
+priv fn blur_lines(src: Vec<u8>, mut dst: Vec<u8>, n: u64, lines: u64, radius: u64, step: u64, pitch: u64) {
+    let r = std.num.min(radius, n - 1)
+    let div = r * 2 + 1
+    for l in 0..lines {
+        for ch in 0..4u64 {
+            let base = l * pitch + ch
+            let last = base + (n - 1) * step
+            let sum: u64 = src[base].to_u64() * (r + 1)
+            for i in 1..r + 1 { sum += src[base + i * step].to_u64() }
+            for i in 0..n {
+                dst[base + i * step] = (sum / div).to_u8()
+                let add = if i + r + 1 < n { src[base + (i + r + 1) * step] } else { src[last] }
+                let sub = if i >= r { src[base + (i - r) * step] } else { src[base] }
+                sum = sum + add.to_u64() - sub.to_u64()
+            }
+        }
+    }
+}
+
+@derive(Copy, Eq, Show) pub struct Margins { pub left: u64 = 0, pub top: u64 = 0, pub right: u64 = 0, pub bottom: u64 = 0 }
+
+/// How many rows and columns at each edge match the top-left pixel within a small tolerance.
+pub fn margins(px: Vec<u8>, w: u64, h: u64) -> Margins {
+    if w < 3 || h < 3 { return Margins {} }
+    let top: u64 = 0
+    while top < h && flat(px, top * w * 4, w, 4, px) { top += 1 }
+    if top >= h { return Margins {} }
+    let bottom: u64 = 0
+    while flat(px, (h - 1 - bottom) * w * 4, w, 4, px) { bottom += 1 }
+    let left: u64 = 0
+    while flat(px, left * 4, h, w * 4, px) { left += 1 }
+    let right: u64 = 0
+    while flat(px, (w - 1 - right) * 4, h, w * 4, px) { right += 1 }
+    Margins { left, top, right, bottom }
+}
+
+priv fn flat(px: Vec<u8>, from: u64, n: u64, step: u64, reference: Vec<u8>) -> bool {
+    for i in 0..n {
+        for c in 0..3u64 {
+            let a = px[from + i * step + c].to_i64()
+            let b = reference[c].to_i64()
+            if a - b > 6 || b - a > 6 { return false }
+        }
+    }
+    true
+}
+
+/// The crop that leaves equal space on every side, for the background tool's Auto Balance.
+pub fn balance(m: Margins, w: u64, h: u64) -> mac.Box4 {
+    let k = std.num.min(std.num.min(m.left, m.right), std.num.min(m.top, m.bottom))
+    let x = (m.left - k).to_f64()
+    let y = (m.top - k).to_f64()
+    mac.Box4 { x, y, w: w.to_f64() - x - (m.right - k).to_f64(), h: h.to_f64() - y - (m.bottom - k).to_f64() }
+}
+
+/// A colour as `#RRGGBB`.
+pub fn hex_color(r: u8, g: u8, b: u8) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = "#"
+    for v in [r, g, b] {
+        let n = v.to_u64()
+        out.push(digits[n / 16..n / 16 + 1])
+        out.push(digits[n % 16..n % 16 + 1])
+    }
+    out
+}

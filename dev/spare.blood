@@ -1,0 +1,28 @@
+/// Keeps the test tools' windows off the screen being worked on.
+namespace dev.spare
+
+/// A display other than the primary one, or the primary when it is the only one.
+pub fn display() -> mac.Display needs { mac.Mac } {
+    let main = mac.display_at(0.0, 0.0)
+    for d in mac.displays() { if d.id != main.id { return d } }
+    main
+}
+
+/// Moves everything the app is about to show, or has just opened, onto `d`. Runs around every turn.
+pub fn settle(mut a: app.App, d: mac.Display) needs { mac.Mac } {
+    a.card_on = d
+    for i in 0..a.pins.len() { if !core.holds(d.area, a.pins[i].at.x, a.pins[i].at.y) { a.pins[i].at.x = d.area.x + 300.0; a.pins[i].at.y = d.area.y + 200.0 } }
+    // Hints follow the real pointer, which is somewhere else.
+    if a.tip_box is .Some(b) { if !core.holds(d.area, b.x, b.y) { a.tip_box = .Some(mac.Box4 { x: d.area.x + 900.0, y: d.area.y + 500.0, ..b }) } }
+    let names: Vec<str> = [app.title(.Settings), app.title(.History), app.title(.Studio)]
+    for e in a.editors { names.push(app.title(.Editor(e.id))) }
+    let ph = mac.primary_height()
+    for n in names {
+        let .Some(o) = mac.window(n) else { continue }
+        let f = mac.Mac.frame(o)
+        if f.origin.x >= d.area.x && f.origin.x < d.area.x + d.area.w { continue }
+        let x = d.area.x + (d.area.w - f.size.width) / 2.0
+        let y = ph - d.area.y - d.area.h / 2.0 - f.size.height / 2.0
+        mac.Mac.set_frame(o, objc.CgRect.new(x, y, f.size.width, f.size.height), true)
+    }
+}

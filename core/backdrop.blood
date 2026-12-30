@@ -1,0 +1,66 @@
+/// The background tool: what goes behind a screenshot and where the screenshot sits on it.
+namespace core
+
+@derive(Copy, Eq, std.Json) pub enum Fill { Gradient, Color, Wallpaper, Picture, Clear }
+
+@derive(std.Json, Eq)
+pub struct Backdrop {
+    pub on: bool = false
+    pub fill: Fill = .Gradient
+    pub preset: u64 = 0
+    pub color: mac.Rgba = mac.Rgba { r: 0.94, g: 0.94, b: 0.96 }
+    pub picture: str = ""
+    /// Space around the screenshot, as a share of its longer side.
+    pub pad: f64 = 0.08
+    pub radius: f64 = 12.0
+    pub shadow: f64 = 0.5
+    /// Index into `ASPECTS`; 0 follows the screenshot.
+    pub aspect: u64 = 0
+    /// 0..=8, row by row; 4 is centred.
+    pub align: u64 = 4
+    pub balance: bool = false
+}
+
+@derive(Copy) pub struct Preset { pub from: u32, pub mid: u32, pub to: u32, pub angle: f64 }
+
+/// Built-in gradients; `PRESET_NAMES` holds their names in the same order.
+pub const PRESETS: [Preset; 20] = [
+    Preset { from: 0xff5f6d, mid: 0xff9068, to: 0xffc371, angle: 35.0 },
+    Preset { from: 0x0f2027, mid: 0x2c7a7b, to: 0x7fe3c4, angle: 45.0 },
+    Preset { from: 0x4338ca, mid: 0x8b5cf6, to: 0xf0abfc, angle: 40.0 },
+    Preset { from: 0xfde68a, mid: 0xfca5a5, to: 0xa5b4fc, angle: 60.0 },
+    Preset { from: 0x1e3a8a, mid: 0x3b82f6, to: 0xbae6fd, angle: 50.0 },
+    Preset { from: 0x14532d, mid: 0x4d9b53, to: 0xd9f99d, angle: 45.0 },
+    Preset { from: 0x3b0764, mid: 0x9d174d, to: 0xfb7185, angle: 35.0 },
+    Preset { from: 0xf5e6d3, mid: 0xe7cba9, to: 0xc89f7b, angle: 70.0 },
+    Preset { from: 0x0f172a, mid: 0x334155, to: 0x94a3b8, angle: 45.0 },
+    Preset { from: 0xf9a8d4, mid: 0xc4b5fd, to: 0x93c5fd, angle: 30.0 },
+    Preset { from: 0xf97316, mid: 0xfacc15, to: 0xbef264, angle: 40.0 },
+    Preset { from: 0x042f2e, mid: 0x10b981, to: 0x818cf8, angle: 55.0 },
+    Preset { from: 0x7f1d1d, mid: 0xdc2626, to: 0xfdba74, angle: 45.0 },
+    Preset { from: 0xf8fafc, mid: 0xe2e8f0, to: 0xcbd5e1, angle: 90.0 },
+    Preset { from: 0x09090b, mid: 0x18181b, to: 0x3f3f46, angle: 60.0 },
+    Preset { from: 0x06b6d4, mid: 0x67e8f9, to: 0xfda4af, angle: 45.0 },
+    Preset { from: 0x581c87, mid: 0x6d28d9, to: 0x2563eb, angle: 45.0 },
+    Preset { from: 0xffedd5, mid: 0xfdba74, to: 0xfb7185, angle: 50.0 },
+    Preset { from: 0xecfdf5, mid: 0x6ee7b7, to: 0x22d3ee, angle: 45.0 },
+    Preset { from: 0x020617, mid: 0x1e1b4b, to: 0x7e22ce, angle: 65.0 },
+]
+
+pub const PRESET_NAMES: [str; 20] = ["Ember", "Lagoon", "Iris", "Dawn", "Fjord", "Moss", "Plum", "Sand", "Slate", "Candy", "Citrus", "Aurora", "Brick", "Mist", "Ink", "Reef", "Grape", "Peach", "Mint", "Night"]
+
+@derive(Copy, Show) pub struct Layout { pub w: f64, pub h: f64, pub x: f64, pub y: f64 }
+
+/// Canvas size and the screenshot's position for a `w` by `h` screenshot.
+pub fn layout(b: Backdrop, w: f64, h: f64) -> Layout {
+    if !b.on { return Layout { w, h, x: 0.0, y: 0.0 } }
+    let p = std.f64.round(b.pad * std.f64.max(w, h))
+    let cw = w + p * 2.0
+    let ch = h + p * 2.0
+    let a = ASPECTS[std.num.min(b.aspect, 6u64)]
+    if a > 0.0 { if cw / ch < a { cw = std.f64.round(ch * a) } else { ch = std.f64.round(cw / a) } }
+    // Off-centre alignment keeps the screenshot flush with that edge, as when it runs off the canvas.
+    let col = (b.align % 3).to_f64() / 2.0
+    let row = (b.align / 3).to_f64() / 2.0
+    Layout { w: cw, h: ch, x: std.f64.round((cw - w) * col), y: std.f64.round((ch - h) * row) }
+}

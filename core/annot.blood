@@ -1,0 +1,153 @@
+/// The annotation document: what is drawn on a screenshot, kept editable until export.
+namespace core
+
+@derive(Copy, Eq, std.Json, Show)
+pub enum Tool { Select, Crop, Arrow, Line, Box, Filled, Ellipse, Spotlight, Counter, Pencil, Marker, Text, Pixelate, Blur, Picture }
+
+/// One annotation, in pixels of the base picture.
+@derive(Eq, std.Json)
+pub struct Mark {
+    pub id: u64 = 0
+    pub tool: Tool = .Arrow
+    pub a: Pt = Pt {}
+    pub b: Pt = Pt {}
+    /// Bend of a curved arrow.
+    pub c: Pt = Pt {}
+    pub pts: Vec<Pt> = []
+    pub color: mac.Rgba = mac.Rgba {}
+    pub width: f64 = 6.0
+    /// Arrow, text or redaction style; the meaning depends on `tool`.
+    pub style: u64 = 0
+    pub text: str = ""
+    pub num: u64 = 0
+    /// Index into the document's pictures, for `Tool.Picture`.
+    pub pic: u64 = 0
+}
+
+@derive(Eq, std.Json)
+pub struct Doc {
+    /// Index of the base picture. Rotating or resizing adds a picture, so undo can go back.
+    pub base: u64 = 0
+    pub marks: Vec<Mark> = []
+    /// Zero width means the whole picture.
+    pub crop: mac.Box4 = mac.Box4 {}
+    pub back: Backdrop = Backdrop {}
+    pub next_id: u64 = 1
+}
+
+pub const ARROWS: [str; 4] = ["Bold", "Thin", "Curved", "Double"]
+pub const TEXTS: [str; 7] = ["Bold", "Outline", "Label", "Rounded", "Mono", "Serif", "Marker"]
+pub const BLURS: [str; 2] = ["Smooth", "Secure"]
+
+pub fn font_size(m: Mark) -> f64 { 12.0 + m.width * 4.0 }
+pub fn counter_radius(m: Mark) -> f64 { 10.0 + m.width * 2.5 }
+
+/// The rectangle a mark covers, before its line width.
+pub fn bounds(m: Mark) -> mac.Box4 {
+    match m.tool {
+        .Pencil => {
+            if m.pts.len() == 0 { return span(m.a, m.b) }
+            let lo = m.pts[0]
+            let hi = m.pts[0]
+            for p in m.pts {
+                lo = pt(std.f64.min(lo.x, p.x), std.f64.min(lo.y, p.y))
+                hi = pt(std.f64.max(hi.x, p.x), std.f64.max(hi.y, p.y))
+            }
+            span(lo, hi)
+        }
+        .Counter => { let r = counter_radius(m); mac.Box4 { x: m.a.x - r, y: m.a.y - r, w: r * 2.0, h: r * 2.0 } }
+        _ => span(m.a, m.b)
+    }
+}
+
+/// Whether a click at `p` lands on the mark. `slop` is the reach in picture pixels.
+pub fn hits(m: Mark, p: Pt, slop: f64) -> bool {
+    let reach = slop + m.width / 2.0
+    match m.tool {
+        .Arrow => if m.style == 2 { seg_dist(p, m.a, bend(m, 0.5)) < reach || seg_dist(p, bend(m, 0.5), m.b) < reach } else { seg_dist(p, m.a, m.b) < reach }
+        .Line | .Marker => seg_dist(p, m.a, m.b) < reach
+        .Pencil => {
+            for i in 1..m.pts.len() { if seg_dist(p, m.pts[i - 1], m.pts[i]) < reach { return true } }
+            false
+        }
+        .Box | .Ellipse => {
+            let r = bounds(m)
+            holds(grow(r, reach), p.x, p.y) && !holds(grow(r, 0.0 - reach), p.x, p.y)
+        }
+        _ => { let r = grow(bounds(m), slop); holds(r, p.x, p.y) }
+    }
+}
+
+/// The point at `t` along a curved arrow.
+pub fn bend(m: Mark, t: f64) -> Pt {
+    let u = 1.0 - t
+    Pt { x: u * u * m.a.x + 2.0 * u * t * m.c.x + t * t * m.b.x, y: u * u * m.a.y + 2.0 * u * t * m.c.y + t * t * m.b.y }
+}
+
+/// The topmost mark under `p`.
+pub fn pick(d: Doc, p: Pt, slop: f64) -> Option<u64> {
+    let i = d.marks.len()
+    while i > 0 {
+        i -= 1
+        if hits(d.marks[i], p, slop) { return .Some(d.marks[i].id) }
+    }
+    .None
+}
+
+pub fn Doc.index(d: Doc, id: u64) -> Option<u64> {
+    for i in 0..d.marks.len() { if d.marks[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn map_marks(mut d: Doc, f: Pt -> Pt) {
+    for i in 0..d.marks.len() {
+        d.marks[i].a = f(d.marks[i].a)
+        d.marks[i].b = f(d.marks[i].b)
+        d.marks[i].c = f(d.marks[i].c)
+        for k in 0..d.marks[i].pts.len() { d.marks[i].pts[k] = f(d.marks[i].pts[k]) }
+    }
+    if d.crop.w > 0.0 {
+        let p = f(pt(d.crop.x, d.crop.y))
+        let q = f(pt(d.crop.x + d.crop.w, d.crop.y + d.crop.h))
+        d.crop = span(p, q)
+    }
+}
+
+/// Moves one mark by a distance.
+pub fn Doc.shift(mut d: Doc, i: u64, dx: f64, dy: f64) {
+    d.marks[i].a = d.marks[i].a.add(dx, dy)
+    d.marks[i].b = d.marks[i].b.add(dx, dy)
+    d.marks[i].c = d.marks[i].c.add(dx, dy)
+    for k in 0..d.marks[i].pts.len() { d.marks[i].pts[k] = d.marks[i].pts[k].add(dx, dy) }
+}
+
+@derive(Copy, Eq) pub enum Turn { Right, FlipH, FlipV, Scale(f64) }
+
+/// Moves every annotation to follow a turn of a `w` by `h` base picture.
+pub fn Doc.follow(mut d: Doc, t: Turn, w: f64, h: f64) {
+    match t {
+        .Right => map_marks(mut d) { p => pt(h - p.y, p.x) }
+        .FlipH => map_marks(mut d) { p => pt(w - p.x, p.y) }
+        .FlipV => map_marks(mut d) { p => pt(p.x, h - p.y) }
+        .Scale(k) => {
+            map_marks(mut d) { p => pt(p.x * k, p.y * k) }
+            for i in 0..d.marks.len() { d.marks[i].width = std.f64.max(1.0, d.marks[i].width * k) }
+        }
+    }
+}
+
+/// The number the next counter shows.
+pub fn Doc.next_number(d: Doc) -> u64 {
+    let n: u64 = 0
+    for m in d.marks { if m.tool == .Counter { n = std.num.max(n, m.num) } }
+    n + 1
+}
+
+pub fn Doc.view_box(d: Doc, w: f64, h: f64) -> mac.Box4 {
+    let all = mac.Box4 { x: 0.0, y: 0.0, w, h }
+    if d.crop.w < 1.0 { all } else { within(d.crop, all) }
+}
+
+/// A saved project: the document and its pictures as base64 PNG, in one file.
+@derive(std.Json)
+pub struct Project { pub version: u64 = 1, pub doc: Doc = Doc {}, pub pictures: Vec<str> = [] }

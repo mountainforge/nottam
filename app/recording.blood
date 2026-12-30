@@ -1,0 +1,407 @@
+/// Screen recording, its live overlays, and writing videos and GIFs.
+namespace app
+
+pub fn App.start_rec(mut a: App, d: mac.Display, r: mac.Box4) needs { mac.Mac, objc.BlockRuntime, std.sys.Fs } {
+    if a.rec is .Some(_) || !a.may_capture() { return }
+    if a.set.mic && !mac.camera_allowed("soun") { a.say("Allow the microphone, then record again"); return }
+    // The first frame should already have the camera in it.
+    if a.set.camera && !a.cam_off && !a.cam_live {
+        a.count = .Some(Count { d, until: a.now, then: .Record(r) })
+        return
+    }
+    if a.set.show_keys && !mac.can_control() { mac.ask_control(); a.say("Showing keystrokes needs Accessibility access") }
+    let rec = Rec { d, area: r }
+    if a.set.clicks || a.set.show_keys || a.set.studio { rec.monitors = .Some(mac.watch_input(a.set.show_keys)) }
+    a.rec = .Some(move rec)
+    a.remenu = true
+    a.resume_rec()
+}
+
+/// Where the camera shows: in its corner of the area being recorded or chosen.
+pub fn App.cam_spot(a: App) -> Option<mac.Box4> {
+    if !a.set.camera || a.cam_off { return .None }
+    let g: Option<mac.Box4> = .None
+    if a.rec is .Some(r) { g = .Some(on_screen(r.d, r.area)) } else if a.count is .Some(c) {
+        if c.then is .Record(r) { g = .Some(on_screen(c.d, r)) }
+    } else if a.shade is .Some(s) {
+        if s.mode == .Record {
+            let d = s.shots[s.on].d
+            // Before there is a real selection, the corner of the whole display.
+            g = .Some(if s.sel.w > 60.0 && s.sel.h > 60.0 { on_screen(d, s.sel) } else { d.area })
+        }
+    }
+    let .Some(r) = g else { return .None }
+    let z = std.f64.round(std.f64.min(a.set.cam_size, std.f64.min(r.w, r.h) * 0.6))
+    .Some(corner(r, a.set.cam_corner, z, z, 20.0))
+}
+
+priv fn on_screen(d: mac.Display, r: mac.Box4) -> mac.Box4 { mac.Box4 { x: d.area.x + r.x, y: d.area.y + r.y, ..r } }
+
+pub fn App.cam_round(a: App, z: f64) -> f64 { if a.set.cam_round { z / 2.0 } else { z * 0.16 } }
+
+/// Opens, resizes and closes the camera as recordings are set up and end. `open` says its window is up.
+pub fn App.keep_camera(mut a: App, open: bool) needs { mac.Mac, objc.BlockRuntime } {
+    let .Some(r) = a.cam_spot() else {
+        if a.cam is .Some(c) { c.close() }
+        a.cam = .None
+        a.cam_live = false
+        return
+    }
+    if a.cam is .Some(c) {
+        if a.cam_size != r.w { c.fit(r.w, a.cam_round(r.w)); a.cam_size = r.w }
+        if !a.cam_live { a.cam_live = c.live() }
+        return
+    }
+    // The test tools show the empty frame and leave the real camera alone.
+    if !open || !mac.bundled() { return }
+    let st = mac.camera_status()
+    if st != 3 {
+        // macOS asks underneath the overlay, so that has to go first.
+        if a.shade is .Some(_) { a.close_shade() }
+        a.count = .None
+        if st == 0 { let _ = mac.camera_allowed("vide"); a.say("Allow the camera, then record again") } else { a.cam_off = true; a.say("Allow the camera for Nottam in System Settings, Privacy & Security") }
+        return
+    }
+    a.cam = mac.open_camera(title(.Camera), r.w, a.cam_round(r.w))
+    a.cam_size = r.w
+    if a.cam is .None { a.cam_off = true; a.say("No camera was found") }
+}
+
+/// Whether a countdown to a recording should hold for the camera. After six seconds it stops waiting.
+pub fn App.hold_for_camera(mut a: App, c: Count) -> bool needs { mac.Mac } {
+    let films = c.then is .Record(_)
+    if !films || !a.set.camera || a.cam_off || a.cam_live { return false }
+    if a.now < c.until + 6_000_000_000 { return true }
+    let up = false
+    if a.cam is .Some(k) { up = k.running() }
+    if up { a.cam_live = true } else { a.cam_off = true; a.say("The camera did not start, so this recording goes without it") }
+    false
+}
+
+/// Starts a stream into the next part file. Pausing ends a part; stopping joins them.
+priv fn App.resume_rec(mut a: App) needs { mac.Mac, objc.BlockRuntime } {
+    let own = mac.numbers(["nottam-ui"])
+    let ok = false
+    let id = a.fresh_id()
+    let path = "${a.dir}/Captures/part-$id.mp4"
+    match move std.mem.take(mut a.rec) {
+        .None => ()
+        .Some(r) => {
+        if mac.content() is .Some(c) {
+            let spec = mac.RecSpec {
+                display: r.d
+                area: r.area
+                fps: if a.set.gif { a.set.gif_fps } else { a.set.fps }
+                scale: a.set.rec_scale
+                // Studio draws its own pointer from the recorded track.
+                cursor: a.set.rec_cursor && !a.set.studio
+                audio: a.set.audio && !a.set.gif
+                mic: a.set.mic && !a.set.gif
+                icons: a.set.hide_icons
+            }
+            r.stream = mac.start_recording(c, spec, own, path, a.target)
+            mac.Mac.release(c)
+        }
+        if r.stream is .Some(_) {
+            r.parts.push(path)
+            r.since = a.now
+            r.paused = false
+            ok = true
+        }
+        a.rec = .Some(move r)
+        }
+    }
+    if !ok { a.abandon_rec(); a.say("The recording could not start") }
+}
+
+priv fn App.abandon_rec(mut a: App) needs { mac.Mac } {
+    if a.rec is .Some(r) {
+        if r.monitors is .Some(m) { m.stop() }
+        for s in r.old { s.free() }
+    }
+    a.rec = .None
+    a.remenu = true
+}
+
+pub fn App.rec_seconds(a: App) -> u64 {
+    match a.rec {
+        .Some(r) => (r.total + (if r.stream is .Some(_) && a.now > r.since { a.now - r.since } else { 0 })) / 1_000_000_000
+        .None => 0
+    }
+}
+
+priv fn App.rec_ending(a: App) -> bool { match a.rec { .Some(r) => r.ending, .None => true } }
+
+pub fn App.pause_rec(mut a: App) needs { mac.Mac, objc.BlockRuntime } {
+    let resume = false
+    if a.rec_ending() { return }
+    match move std.mem.take(mut a.rec) {
+        .None => ()
+        .Some(r) => {
+        if r.stream is .Some(s) {
+            r.stream = .None
+            r.paused = true
+            r.total += a.now - r.since
+            mac.stop_recording(s)
+            r.old.push(s)
+        } else { resume = true }
+        a.rec = .Some(move r)
+        }
+    }
+    if resume { a.resume_rec() }
+    a.remenu = true
+}
+
+pub fn App.stop_rec(mut a: App, discard: bool) needs { mac.Mac, objc.BlockRuntime, std.sys.Fs, std.sys.Clock } {
+    if a.rec_ending() { return }
+    match move std.mem.take(mut a.rec) {
+        .None => ()
+        .Some(r) => {
+        r.ending = true
+        r.ending_at = a.now
+        r.discard = discard
+        if r.stream is .Some(s) {
+            r.stream = .None
+            r.total += a.now - r.since
+            mac.stop_recording(s)
+            r.old.push(s)
+        }
+        a.rec = .Some(move r)
+        }
+    }
+    a.remenu = true
+    a.part_done()
+}
+
+/// Closes a stopped recording once its files are complete. macOS does not always report that, so this
+/// looks at the files themselves and runs on every tick until they are ready.
+pub fn App.part_done(mut a: App) needs { mac.Mac, objc.BlockRuntime, std.sys.Fs, std.sys.Clock } {
+    let ready = false
+    if a.rec is .Some(r) {
+        if !r.ending { return }
+        ready = true
+        for p in r.parts { if mac.open_movie(p) is .Some(m) { m.free() } else { ready = false } }
+        if a.now > r.ending_at + 10_000_000_000 { ready = true }
+    }
+    if !ready { return }
+    a.close_rec()
+    a.maybe_again()
+    if a.leaving { a.quit = true }
+}
+
+/// Quits, saving a running recording first.
+pub fn App.leave(mut a: App) needs { mac.Mac, objc.BlockRuntime, std.sys.Fs, std.sys.Clock } {
+    if a.rec is .None { a.quit = true; return }
+    a.leaving = true
+    a.stop_rec(false)
+}
+
+/// Puts recordings left behind by a crash or a forced quit into the history.
+pub fn App.recover(mut a: App) needs { mac.Mac, std.sys.Fs, std.sys.Clock } {
+    let dir = "${a.dir}/Captures"
+    let files = std.sys.Fs.list(dir) catch { _ => return }
+    for f in files {
+        if !f.name.starts_with("part-") || !f.name.ends_with(".mp4") { continue }
+        let path = "$dir/${f.name}"
+        let .Some(m) = mac.open_movie(path) else { continue }
+        m.free()
+        let id = a.fresh_id()
+        let to = "$dir/$id.mp4"
+        std.sys.Fs.rename(path, to) catch { _ => continue }
+        let it = core.Item { id, kind: .Video, path: to, name: "Recovered Recording ${mac.stamp("yyyy-MM-dd 'at' HH.mm.ss")}", at: seconds() }
+        if preview(it) is .Some(p) { it.w = p.w; it.h = p.h; p.free() }
+        a.hist.items.insert(0, it) catch { _ => () }
+        a.save_history()
+    }
+}
+
+priv fn App.close_rec(mut a: App) needs { mac.Mac, objc.BlockRuntime, std.sys.Fs, std.sys.Clock } {
+    let parts: Vec<str> = []
+    let spots: Vec<core.Spot> = []
+    let discard = false
+    if a.rec is .Some(r) { parts = r.parts.clone(); spots = r.spots.clone(); discard = r.discard }
+    a.abandon_rec()
+    if discard || parts.len() == 0 { for p in parts { std.sys.Fs.remove(p) catch { _ => () } }; return }
+    let id = a.fresh_id()
+    let path = "${a.dir}/Captures/$id.mp4"
+    let ok = false
+    if parts.len() == 1 {
+        ok = true
+        std.sys.Fs.rename(parts[0], path) catch { _ => ok = false }
+    } else {
+        let v: Vec<mac.Piece> = []
+        for p in parts { v.push(mac.Piece { path: p.clone() }) }
+        ok = mac.join(v, v, path)
+        if ok { for p in parts { std.sys.Fs.remove(p) catch { _ => () } } }
+    }
+    if !ok { a.say("The recording could not be saved"); return }
+    let it = core.Item { id, kind: .Video, path, name: "${a.set.name} Recording ${mac.stamp("yyyy-MM-dd 'at' HH.mm.ss")}", at: seconds() }
+    if a.set.studio && spots.len() > 0 {
+        it.track = "${a.dir}/Captures/$id.json"
+        std.sys.write_text(it.track, std.json.encode(spots)) catch { _ => it.track = "" }
+    }
+    if a.set.gif && !a.set.studio && !a.leaving { a.make_gif(it); return }
+    a.add_video(it.clone())
+    if a.set.studio && !a.leaving { a.open_studio(it) }
+}
+
+/// Puts a finished video in the history and shows its card.
+pub fn App.add_video(mut a: App, move it: core.Item) needs { mac.Mac, std.sys.Fs } {
+    if preview(it) is .Some(p) {
+        it.w = p.w
+        it.h = p.h
+        a.hist.items.insert(0, it.clone()) catch { _ => () }
+        a.save_history()
+        a.show_card(it, p)
+        p.free()
+    } else { a.say("The video could not be read") }
+}
+
+/// Notes a click or release from the input monitor.
+pub fn App.saw_click(mut a: App, x: f64, y: f64, down: bool) {
+    let now = a.now
+    match move std.mem.take(mut a.rec) {
+        .None => ()
+        .Some(r) => {
+        r.down = down
+        let px = x - r.d.area.x
+        let py = y - r.d.area.y
+        if down { r.ripples.push(Ripple { x: px, y: py, born: now }) } else if r.ripples.len() > 0 { r.ripples[r.ripples.len() - 1].up = now }
+        r.ripples.retain { p => now - p.born < 5_000_000_000 }
+        a.rec = .Some(move r)
+        }
+    }
+}
+
+pub fn App.saw_key(mut a: App, code: u32, flags: u64) {
+    let k = core.Keys { code, cmd: flags & 0x100000 != 0, shift: flags & 0x20000 != 0, opt: flags & 0x80000 != 0, ctrl: flags & 0x40000 != 0 }
+    if !a.set.keys_all && !k.cmd && !k.ctrl { return }
+    let s = k.show()
+    if s.len() == 0 { return }
+    let now = a.now
+    match move std.mem.take(mut a.rec) {
+        .None => ()
+        .Some(r) => {
+        // Plain typing builds up a word; shortcuts stand alone.
+        let plain = !k.cmd && !k.ctrl && !k.opt
+        let joins = plain && r.label.len() < 24 && now - r.label_at < 1_200_000_000 && !r.label.contains("⌘") && !r.label.contains("⌃")
+        r.label = if joins { "${r.label}$s" } else { s.clone() }
+        r.label_at = now
+        a.rec = .Some(move r)
+        }
+    }
+}
+
+/// Records where the pointer is, for the studio's zooms and cursor.
+pub fn App.track(mut a: App) needs { mac.Mac } {
+    let now = a.now
+    match move std.mem.take(mut a.rec) {
+        .None => ()
+        .Some(r) => {
+        if r.stream is .Some(_) {
+            let (x, y) = mac.mouse()
+            let t = (r.total + (now - r.since)).to_f64() / 1.0e9
+            r.spots.push(core.Spot { t, x: (x - r.d.area.x - r.area.x) / r.area.w, y: (y - r.d.area.y - r.area.y) / r.area.h, down: r.down })
+        }
+        a.rec = .Some(move r)
+        }
+    }
+}
+
+// ---- Writing videos
+
+pub fn App.make_gif(mut a: App, it: core.Item) needs { mac.Mac } {
+    let .Some(m) = mac.open_movie(it.path) else { a.say("The video could not be read"); return }
+    let k = std.f64.min(1.0, a.set.gif_width / m.w)
+    let fps = a.set.gif_fps.to_f64()
+    let n = std.num.max(1u64, (m.dur * fps).to_u64())
+    let id = a.fresh_id()
+    let out = "${a.dir}/Captures/$id.gif"
+    let g = mac.open_gif(out, n, fps)
+    if g is .None { m.free(); a.say("The GIF could not be written"); return }
+    a.job = .Some(Job { movie: m, source: it.clone(), out, gif: g, from: 0.0, fps, n, w: std.f64.round(m.w * k), h: std.f64.round(m.h * k) })
+}
+
+pub fn App.export_studio(mut a: App) needs { mac.Mac } {
+    if a.job is .Some(_) { return }
+    let made: Option<Job> = .None
+    let id = a.fresh_id()
+    if a.studio is .Some(s) {
+        let .Some(m) = mac.open_movie(s.item.path) else { return }
+        let l = core.layout(s.look.back, m.w, m.h)
+        let k = std.f64.min(1.0, s.look.max / std.f64.max(l.w, l.h))
+        let w = std.f64.floor(l.w * k / 2.0) * 2.0
+        let h = std.f64.floor(l.h * k / 2.0) * 2.0
+        let to = std.f64.min(s.look.to, m.dur)
+        let fps = s.look.fps.to_f64()
+        let n = std.num.max(1u64, ((to - s.look.from) * fps).to_u64())
+        let out = "${a.dir}/Captures/$id.mp4"
+        let wr = mac.open_writer(out, w, h, w * h * fps * 0.12)
+        if wr is .None { m.free() } else {
+            made = .Some(Job { movie: m, source: s.item.clone(), out, writer: wr, look: .Some(s.look.clone()), spots: s.spots.clone(), from: s.look.from, fps, n, w, h, sound: m.audio })
+        }
+    }
+    if made is .None { a.say("The export could not start"); return }
+    a.job = move made
+}
+
+/// Writes frames for about 40 ms, then lets the interface run.
+pub fn App.work(mut a: App) needs { mac.Mac, objc.BlockRuntime, std.sys.Fs, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let art = studio_art(a)
+    let done = false
+    match move std.mem.take(mut a.job) {
+        .None => ()
+        .Some(j) => {
+        while j.i < j.n && std.sys.Clock.now() - t0 < 40_000_000 {
+            let pool = mac.Mac.pool_push()
+            let t = j.i.to_f64() / j.fps
+            if j.movie.frame(j.from + t, 0.0, 4096.0) is .Some(p) {
+                if j.gif is .Some(g) {
+                    if mac.Canvas.new(j.w, j.h) is .Some(c) {
+                        c.image(p, 0.0, 0.0, j.w, j.h)
+                        if c.pic() is .Some(q) { g.add(q); q.free() }
+                        c.free()
+                    }
+                }
+                if j.writer is .Some(w) {
+                    if j.look is .Some(l) { let _ = w.frame(t) { c => compose(c, p, l, j.spots, j.from + t, j.w, art) } }
+                }
+                p.free()
+            }
+            mac.Mac.pool_pop(pool)
+            j.i += 1
+        }
+        done = j.i >= j.n
+        a.job = .Some(move j)
+        }
+    }
+    if done { a.finish_job() }
+}
+
+priv fn App.finish_job(mut a: App) needs { mac.Mac, objc.BlockRuntime, std.sys.Fs, std.sys.Clock } {
+    let ok = false
+    let out = core.Item {}
+    let old = ""
+    if a.job is .Some(j) {
+        let kind: core.Kind = .Video
+        if j.gif is .Some(g) { ok = g.finish(); kind = .Gif; old = j.source.path.clone() }
+        if j.writer is .Some(w) { ok = w.finish() }
+        let path = j.out.clone()
+        if ok && j.sound {
+            let mixed = "${j.out}.mp4"
+            let len = j.n.to_f64() / j.fps
+            if mac.join([mac.Piece { path: j.out.clone() }], [mac.Piece { path: j.source.path.clone(), from: j.from, len }], mixed) {
+                std.sys.Fs.remove(j.out) catch { _ => () }
+                path = mixed
+            }
+        }
+        j.movie.free()
+        out = core.Item { id: a.next, kind, path, name: "${a.set.name} ${if kind == .Gif { "GIF" } else { "Video" }} ${mac.stamp("yyyy-MM-dd 'at' HH.mm.ss")}", w: j.w, h: j.h, at: seconds() }
+    }
+    a.next += 1
+    a.job = .None
+    if !ok { a.say("The export failed"); return }
+    if old.len() > 0 { std.sys.Fs.remove(old) catch { _ => () } }
+    a.add_video(move out)
+}

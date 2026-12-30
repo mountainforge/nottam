@@ -1,0 +1,38 @@
+/// Development aid: renders every annotation onto one picture, to look at the renderer's output.
+namespace dev.sheet
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    provide { mac.Mac } {
+        let pool = mac.Mac.pool_push()
+        defer mac.Mac.pool_pop(pool)
+        let c = mac.Canvas.new(1200.0, 760.0) ?? { return 2 }
+        c.fill_rect(0.0, 0.0, 1200.0, 760.0, mac.rgb(0xfafafa))
+        for i in 0..18u64 { c.text("The quick brown fox $i jumps over the lazy dog, and account 4929-1187 stays secret.", 40.0, 30.0 + i.to_f64() * 40.0, .System, 20.0, mac.rgb(0x333333)) }
+        let base = c.pic() ?? { return 3 }
+        let red = mac.rgb(0xff3b30)
+        let blue = mac.rgb(0x0a84ff)
+        let ms: Vec<core.Mark> = []
+        for s in 0..4u64 {
+            let x = 60.0 + s.to_f64() * 160.0
+            ms.push(core.Mark { id: s, tool: .Arrow, style: s, a: core.pt(x, 180.0), b: core.pt(x + 120.0, 70.0), c: core.pt(x, 60.0), color: red, width: 9.0 })
+        }
+        ms.push(core.Mark { id: 10, tool: .Box, a: core.pt(720.0, 60.0), b: core.pt(860.0, 160.0), color: blue })
+        ms.push(core.Mark { id: 11, tool: .Ellipse, a: core.pt(890.0, 60.0), b: core.pt(1010.0, 160.0), color: mac.rgb(0x34c759) })
+        ms.push(core.Mark { id: 12, tool: .Filled, a: core.pt(1040.0, 60.0), b: core.pt(1150.0, 160.0), color: mac.rgb(0x111111) })
+        ms.push(core.Mark { id: 13, tool: .Pixelate, a: core.pt(400.0, 230.0), b: core.pt(700.0, 290.0) })
+        ms.push(core.Mark { id: 14, tool: .Blur, a: core.pt(400.0, 310.0), b: core.pt(560.0, 370.0) })
+        ms.push(core.Mark { id: 15, tool: .Blur, style: 1, a: core.pt(580.0, 310.0), b: core.pt(740.0, 370.0) })
+        ms.push(core.Mark { id: 16, tool: .Marker, a: core.pt(40.0, 283.0), b: core.pt(330.0, 283.0), color: mac.rgb(0xffd60a), width: 26.0 })
+        for s in 0..7u64 { ms.push(core.Mark { id: 20 + s, tool: .Text, style: s, text: core.TEXTS[s].clone(), a: core.pt(60.0 + (s % 4).to_f64() * 270.0, 420.0 + (s / 4).to_f64() * 90.0), color: if s % 2 == 0 { red } else { blue }, width: 9.0 }) }
+        for n in 1..4u64 { ms.push(core.Mark { id: 30 + n, tool: .Counter, num: n, a: core.pt(780.0 + n.to_f64() * 60.0, 260.0), color: red }) }
+        let wave: Vec<core.Pt> = []
+        for i in 0..40u64 { wave.push(core.pt(800.0 + i.to_f64() * 8.0, 340.0 + std.f64.sin(i.to_f64() / 4.0) * 20.0)) }
+        ms.push(core.Mark { id: 40, tool: .Pencil, pts: move wave, color: mac.rgb(0xaf52de) })
+        ms.push(core.Mark { id: 41, tool: .Spotlight, a: core.pt(30.0, 20.0), b: core.pt(1170.0, 620.0) })
+        let d = core.Doc { marks: move ms, back: core.Backdrop { on: true, preset: 2 } }
+        let p = core.render(d, [base], .None) ?? { return 4 }
+        let args = std.os.args()
+        let out = if args.len() > 1 { args[1].clone() } else { "build/sheet.png" }
+        if mac.write_pic(p, out, .Png, 1.0, 72.0) { 0 } else { 5 }
+    }
+}
